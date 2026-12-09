@@ -30,7 +30,7 @@ type Client struct {
 
 func New(apiVersion string) *Client {
 	if strings.TrimSpace(apiVersion) == "" {
-		apiVersion = "v21.0"
+		apiVersion = "v27.0"
 	}
 
 	return &Client{
@@ -50,21 +50,22 @@ func (c *Client) VerifyConnection(ctx context.Context, channel provider.Channel)
 		return provider.Capabilities{}, provider.NewError(providerName, provider.ErrAuthRequired, "page ID and access token are required", nil)
 	}
 
-	endpoint := fmt.Sprintf("%s/%s/%s?fields=id,name,tasks", c.baseURL, c.apiVersion, channel.ExternalPageID)
+	// Graph API v27.0 Page nodes expose id/name; tasks is only exposed on /me/accounts.
+	endpoint := fmt.Sprintf("%s/%s/%s?fields=id,name", c.baseURL, c.apiVersion, channel.ExternalPageID)
 	var pageResp struct {
-		ID    string   `json:"id"`
-		Tasks []string `json:"tasks"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
 	}
 
 	if err := c.doJSON(ctx, http.MethodGet, endpoint, channel.AccessToken, nil, &pageResp); err != nil {
 		return provider.Capabilities{}, err
 	}
 
-	canManage := contains(pageResp.Tasks, "CREATE_CONTENT") || len(pageResp.Tasks) == 0
+	valid := pageResp.ID != ""
 	return provider.Capabilities{
-		CanPublishPhoto: canManage,
-		CanPublishReel:  canManage,
-		CanReadInsights: true,
+		CanPublishPhoto: valid,
+		CanPublishReel:  false, // Reels upload remains false until live M1 Reels flow is verified
+		CanReadInsights: valid,
 	}, nil
 }
 
@@ -257,14 +258,4 @@ func classifyGraphError(status int, raw []byte) error {
 	}
 
 	return provider.NewError(providerName, provider.ErrTemporary, msg, nil)
-}
-
-func contains(items []string, target string) bool {
-	for _, item := range items {
-		if item == target {
-			return true
-		}
-	}
-
-	return false
 }

@@ -16,14 +16,19 @@ func TestVerifyConnectionAndPublishPhoto(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`{"id":"12345","name":"Test Page","tasks":["CREATE_CONTENT"]}`))
+			if r.URL.Query().Get("fields") != "id,name" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"(#100) Tried accessing nonexisting field (tasks)","code":100}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"12345","name":"Test Page"}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"id":"999","post_id":"12345_999"}`))
 	}))
 	defer srv.Close()
 
-	client := New("v21.0").WithBaseURL(srv.URL)
+	client := New("v27.0").WithBaseURL(srv.URL)
 	ch := provider.Channel{ID: "ch-1", ExternalPageID: "12345", AccessToken: "page-token"}
 
 	caps, err := client.VerifyConnection(context.Background(), ch)
@@ -58,7 +63,7 @@ func TestGraphAuthError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := New("v21.0").WithBaseURL(srv.URL)
+	client := New("v27.0").WithBaseURL(srv.URL)
 	_, err := client.VerifyConnection(context.Background(), provider.Channel{ExternalPageID: "123", AccessToken: "bad"})
 
 	var pErr *provider.ProviderError
