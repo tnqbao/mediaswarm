@@ -92,7 +92,7 @@ func statusForErr(err error) int {
 		return http.StatusNotFound
 	}
 
-	if errors.Is(err, ErrAlreadyPublished) {
+	if errors.Is(err, ErrAlreadyPublished) || errors.Is(err, ErrApprovalMismatch) || errors.Is(err, ErrArtifactTampered) || errors.Is(err, ErrCaptionMismatch) || errors.Is(err, ErrWrongPage) {
 		return http.StatusConflict
 	}
 
@@ -121,7 +121,7 @@ func safeErrorMessage(err error) string {
 		return pErr.Message
 	}
 
-	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrPageNotConnected) || errors.Is(err, ErrAlreadyPublished) {
+	if errors.Is(err, ErrNotFound) || errors.Is(err, ErrPageNotConnected) || errors.Is(err, ErrAlreadyPublished) || errors.Is(err, ErrApprovalMismatch) || errors.Is(err, ErrArtifactTampered) || errors.Is(err, ErrCaptionMismatch) || errors.Is(err, ErrWrongPage) {
 		return err.Error()
 	}
 

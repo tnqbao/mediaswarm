@@ -21,6 +21,10 @@ var (
 	ErrNotFound         = errors.New("publishing record not found")
 	ErrAlreadyPublished = errors.New("workflow revision already has a publication record")
 	ErrPageNotConnected = errors.New("no Facebook Page connected for channel")
+	ErrApprovalMismatch = errors.New("revision is not the latest Gate 2 approved revision")
+	ErrArtifactTampered = errors.New("artifact hash does not match approved revision")
+	ErrCaptionMismatch  = errors.New("caption does not match Gate 2 approved revision")
+	ErrWrongPage        = errors.New("destination Page does not match channel connection")
 )
 
 type Repository struct {
@@ -58,7 +62,18 @@ func (r *Repository) UpsertPageConnection(ctx context.Context, channelID, extern
 	}
 
 	id := uuid.NewString()
-	_, err = r.db.ExecContext(
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return PageConnection{}, fmt.Errorf("begin page connection tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Keep channel -> Facebook Page mapping deterministic (one active Page per channel).
+	if _, err := tx.ExecContext(ctx, `DELETE FROM channel_connections WHERE channel_id = ? AND platform = 'facebook' AND external_page_id != ?`, channelID, externalPageID); err != nil {
+		return PageConnection{}, fmt.Errorf("clear previous channel page mapping: %w", err)
+	}
+
+	_, err = tx.ExecContext(
 		ctx,
 		`INSERT INTO channel_connections (id, channel_id, platform, external_page_id, credential_ref, capability_snapshot)
 		 VALUES (?, ?, 'facebook', ?, ?, ?)
@@ -70,6 +85,10 @@ func (r *Repository) UpsertPageConnection(ctx context.Context, channelID, extern
 	)
 	if err != nil {
 		return PageConnection{}, fmt.Errorf("upsert channel connection: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return PageConnection{}, fmt.Errorf("commit page connection: %w", err)
 	}
 
 	return r.GetPageByChannel(ctx, channelID)
@@ -143,6 +162,49 @@ func (r *Repository) ListPages(ctx context.Context) ([]PageConnection, error) {
 	}
 
 	return out, rows.Err()
+}
+
+func (r *Repository) LoadGate2Approved(ctx context.Context, workflowID, revisionID string) (ApprovedRevision, error) {
+	var latestID string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT id FROM content_revisions WHERE workflow_id = ? AND kind = 'final' ORDER BY revision_no DESC LIMIT 1`,
+		workflowID,
+	).Scan(&latestID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && latestID != revisionID) {
+		return ApprovedRevision{}, ErrApprovalMismatch
+	}
+	if err != nil {
+		return ApprovedRevision{}, fmt.Errorf("load latest final revision: %w", err)
+	}
+
+	var approved ApprovedRevision
+	err = r.db.QueryRowContext(
+		ctx,
+		`SELECT r.id, r.payload_json, r.digest
+		 FROM approvals a
+		 JOIN content_revisions r ON r.id = a.revision_id
+		 WHERE a.workflow_id = ? AND a.gate = 'gate2' AND a.decision = 'approve' AND a.revision_id = ? AND a.digest = r.digest
+		 ORDER BY a.decided_at DESC LIMIT 1`,
+		workflowID, revisionID,
+	).Scan(&approved.RevisionID, &approved.PayloadJSON, &approved.Digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ApprovedRevision{}, ErrApprovalMismatch
+	}
+	if err != nil {
+		return ApprovedRevision{}, fmt.Errorf("load gate2 approval: %w", err)
+	}
+
+	artErr := r.db.QueryRowContext(
+		ctx,
+		`SELECT storage_key, sha256 FROM artifacts WHERE revision_id = ? ORDER BY created_at DESC LIMIT 1`,
+		revisionID,
+	).Scan(&approved.ArtifactPath, &approved.ArtifactSHA256)
+	if artErr != nil && !errors.Is(artErr, sql.ErrNoRows) {
+		return ApprovedRevision{}, fmt.Errorf("load approved artifact: %w", artErr)
+	}
+
+	return approved, nil
 }
 
 func (r *Repository) CreatePublicationAndAttempt(ctx context.Context, workflowID, revisionID, channelID, phase string) (Publication, string, error) {
