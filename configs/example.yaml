@@ -1,0 +1,15 @@
+http_addr: "0.0.0.0:8080"
+data_dir: "/var/lib/mediaswarm"
+db_path: "/var/lib/mediaswarm/mediaswarm.db"
+meta_api_version: "v21.0"
+telegram:
+  mode: "polling"
+  owner_id: 0
+  chat_id: 0
+concurrency:
+  agy: 1
+  muse: 1
+limits:
+  max_stage_attempts: 3
+  max_qc_revisions: 2
+log_level: "info"
