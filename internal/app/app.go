@@ -7,11 +7,14 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/config"
 	"github.com/tnqbao/mediaswarm/internal/database"
+	"github.com/tnqbao/mediaswarm/internal/provider/muse"
 	"github.com/tnqbao/mediaswarm/internal/server"
 	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
@@ -67,8 +70,48 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	compCtrl := company.NewController(compRepo)
 	wfCtrl := workflow.NewController(wfSvc)
 
+	museCtrl, museDriver, err := buildMuse(ctx, cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer museDriver.Shutdown()
+
 	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl)
+	srv.MountAdmin(cfg.AdminToken, museCtrl)
 	return srv.Start(ctx)
+}
+
+func buildMuse(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*muse.Controller, *muse.BrowserDriver, error) {
+	key, err := muse.LoadOrCreateMasterKey(cfg.MasterKeyFile, cfg.DataDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("muse master key: %w", err)
+	}
+
+	store, err := muse.NewEncryptedStore(filepath.Join(cfg.DataDir, "muse-sessions.enc"), key)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	pool, err := muse.NewAccountPool(store)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load muse sessions: %w", err)
+	}
+
+	validator := muse.NewSessionValidator(cfg.MuseSiteURL)
+	driver, err := muse.NewBrowserDriver(muse.BrowserDriverConfig{
+		DataDir:     cfg.DataDir,
+		ChromeBin:   cfg.ChromeBin,
+		SiteURL:     cfg.MuseSiteURL,
+		CDPPort:     cfg.MuseCDPPort,
+		Concurrency: cfg.MuseConcurrency,
+		NoSandbox:   cfg.MuseNoSandbox,
+	}, pool, validator, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	driver.StartKeepalive(ctx, 10*time.Minute)
+	return muse.NewController(pool, validator, driver), driver, nil
 }
 
 func MigrateUp(cfg *config.Config, logger *slog.Logger) error {
