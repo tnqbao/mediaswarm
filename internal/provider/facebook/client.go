@@ -8,8 +8,10 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,9 +19,10 @@ import (
 )
 
 const (
-	providerName   = "facebook"
-	defaultBaseURL = "https://graph.facebook.com"
-	maxRespBytes   = 2 << 20
+	providerName    = "facebook"
+	defaultBaseURL  = "https://graph.facebook.com"
+	facebookWebRoot = "https://www.facebook.com"
+	maxRespBytes    = 2 << 20
 )
 
 type Client struct {
@@ -36,7 +39,7 @@ func New(apiVersion string) *Client {
 	return &Client{
 		apiVersion: apiVersion,
 		baseURL:    defaultBaseURL,
-		httpClient: &http.Client{Timeout: 60 * time.Second},
+		httpClient: &http.Client{Timeout: 2 * time.Minute},
 	}
 }
 
@@ -64,7 +67,7 @@ func (c *Client) VerifyConnection(ctx context.Context, channel provider.Channel)
 	valid := pageResp.ID != ""
 	return provider.Capabilities{
 		CanPublishPhoto: valid,
-		CanPublishReel:  false, // Reels upload remains false until live M1 Reels flow is verified
+		CanPublishReel:  valid,
 		CanReadInsights: valid,
 	}, nil
 }
@@ -75,10 +78,51 @@ func (c *Client) Publish(ctx context.Context, req provider.PublicationRequest) (
 	}
 
 	if req.IsReel {
-		return provider.PublicationReceipt{}, provider.NewError(providerName, provider.ErrUnsupported, "Reels upload requires live M1 verification against pinned Graph API version", nil)
+		return c.publishReel(ctx, req)
 	}
 
 	return c.publishPhoto(ctx, req)
+}
+
+func (c *Client) Reconcile(ctx context.Context, channel provider.Channel, remoteID string) (provider.PublicationReceipt, error) {
+	if channel.AccessToken == "" || strings.TrimSpace(remoteID) == "" {
+		return provider.PublicationReceipt{}, provider.NewError(providerName, provider.ErrInvalidInput, "remote ID and access token are required", nil)
+	}
+
+	endpoint := fmt.Sprintf("%s/%s/%s?fields=id,status,permalink_url", c.baseURL, c.apiVersion, url.PathEscape(remoteID))
+	rawResp, err := c.doRaw(ctx, http.MethodGet, endpoint, "Bearer "+channel.AccessToken, "", nil)
+	if err != nil {
+		return provider.PublicationReceipt{}, err
+	}
+
+	var node struct {
+		ID           string `json:"id"`
+		PermalinkURL string `json:"permalink_url"`
+		Status       *struct {
+			VideoStatus     string `json:"video_status"`
+			ProcessingPhase struct {
+				Status string `json:"status"`
+			} `json:"processing_phase"`
+			PublishingPhase struct {
+				Status        string `json:"status"`
+				PublishStatus string `json:"publish_status"`
+			} `json:"publishing_phase"`
+		} `json:"status"`
+	}
+
+	if err := json.Unmarshal(rawResp, &node); err != nil {
+		return provider.PublicationReceipt{}, provider.NewError(providerName, provider.ErrUpstreamChanged, "invalid reconcile response", err)
+	}
+
+	status := resolveNodeStatus(node.ID, node.Status)
+	return provider.PublicationReceipt{
+		PageID:      channel.ExternalPageID,
+		RemoteID:    remoteID,
+		Status:      status,
+		Permalink:   normalizePermalink(node.PermalinkURL),
+		PublishedAt: time.Now().UTC(),
+		RawResponse: string(rawResp),
+	}, nil
 }
 
 func (c *Client) Insights(ctx context.Context, req provider.InsightsRequest) (provider.InsightsSnapshot, error) {
@@ -86,7 +130,8 @@ func (c *Client) Insights(ctx context.Context, req provider.InsightsRequest) (pr
 		return provider.InsightsSnapshot{}, provider.NewError(providerName, provider.ErrInvalidInput, "remote ID and access token are required", nil)
 	}
 
-	endpoint := fmt.Sprintf("%s/%s/%s/insights?metric=post_impressions", c.baseURL, c.apiVersion, req.RemoteID)
+	// Graph API v27.0 deprecated post_impressions in favor of post_media_view.
+	endpoint := fmt.Sprintf("%s/%s/%s/insights?metric=post_media_view", c.baseURL, c.apiVersion, url.PathEscape(req.RemoteID))
 	var raw struct {
 		Data []struct {
 			Name   string `json:"name"`
@@ -191,6 +236,107 @@ func (c *Client) publishPhoto(ctx context.Context, req provider.PublicationReque
 	}, nil
 }
 
+func (c *Client) publishReel(ctx context.Context, req provider.PublicationRequest) (provider.PublicationReceipt, error) {
+	info, err := os.Stat(req.MediaPath)
+	if err != nil || info.Size() <= 0 {
+		return provider.PublicationReceipt{}, provider.NewError(providerName, provider.ErrInvalidInput, "valid non-empty reel video file is required", err)
+	}
+
+	reelsEndpoint := fmt.Sprintf("%s/%s/%s/video_reels", c.baseURL, c.apiVersion, req.Channel.ExternalPageID)
+	var startResp struct {
+		VideoID   string `json:"video_id"`
+		UploadURL string `json:"upload_url"`
+	}
+
+	startBody := map[string]string{"upload_phase": "start"}
+	if err := c.doJSON(ctx, http.MethodPost, reelsEndpoint, req.Channel.AccessToken, startBody, &startResp); err != nil {
+		return provider.PublicationReceipt{}, err
+	}
+
+	if startResp.VideoID == "" || startResp.UploadURL == "" {
+		return provider.PublicationReceipt{}, provider.NewError(providerName, provider.ErrUpstreamChanged, "missing video_id or upload_url in reel start phase", nil)
+	}
+
+	if err := c.uploadReelBinary(ctx, startResp.UploadURL, req.Channel.AccessToken, req.MediaPath, info.Size()); err != nil {
+		return provider.PublicationReceipt{}, err
+	}
+
+	form := url.Values{}
+	form.Set("video_id", startResp.VideoID)
+	form.Set("upload_phase", "finish")
+	form.Set("video_state", "PUBLISHED")
+	form.Set("description", req.Caption)
+
+	finishReq, err := http.NewRequestWithContext(ctx, http.MethodPost, reelsEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return provider.PublicationReceipt{}, err
+	}
+
+	finishReq.Header.Set("Authorization", "Bearer "+req.Channel.AccessToken)
+	finishReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := c.httpClient.Do(finishReq)
+	if err != nil {
+		return provider.PublicationReceipt{}, provider.NewError(providerName, provider.ErrOutcomeUnknown, "reel finish outcome unknown for video_id="+startResp.VideoID, err)
+	}
+	defer resp.Body.Close()
+
+	rawFinish, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+	if err != nil {
+		return provider.PublicationReceipt{}, provider.NewError(providerName, provider.ErrOutcomeUnknown, "failed reading reel finish response for video_id="+startResp.VideoID, err)
+	}
+
+	if resp.StatusCode >= 400 {
+		return provider.PublicationReceipt{}, classifyGraphError(resp.StatusCode, rawFinish)
+	}
+
+	return provider.PublicationReceipt{
+		PageID:      req.Channel.ExternalPageID,
+		AttemptID:   req.AttemptID,
+		RemoteID:    startResp.VideoID,
+		Status:      "processing",
+		Permalink:   fmt.Sprintf("%s/reel/%s/", facebookWebRoot, startResp.VideoID),
+		PublishedAt: time.Now().UTC(),
+		RawResponse: string(rawFinish),
+	}, nil
+}
+
+func (c *Client) uploadReelBinary(ctx context.Context, uploadURL, token, mediaPath string, fileSize int64) error {
+	file, err := os.Open(mediaPath)
+	if err != nil {
+		return provider.NewError(providerName, provider.ErrInvalidInput, "cannot open reel video file", err)
+	}
+	defer file.Close()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, file)
+	if err != nil {
+		return err
+	}
+
+	req.ContentLength = fileSize
+	req.Header.Set("Authorization", "OAuth "+token)
+	req.Header.Set("offset", "0")
+	req.Header.Set("file_size", strconv.FormatInt(fileSize, 10))
+	req.Header.Set("Content-Type", "application/octet-stream")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return provider.NewError(providerName, provider.ErrTemporary, "reel binary upload failed", err)
+	}
+	defer resp.Body.Close()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+	if err != nil {
+		return provider.NewError(providerName, provider.ErrTemporary, "read reel binary upload response failed", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		return classifyGraphError(resp.StatusCode, rawResp)
+	}
+
+	return nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, endpoint, token string, reqBody any, out any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -201,27 +347,9 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint, token string, req
 		bodyReader = bytes.NewReader(raw)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	rawResp, err := c.doRaw(ctx, method, endpoint, "Bearer "+token, "application/json", bodyReader)
 	if err != nil {
 		return err
-	}
-
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return provider.NewError(providerName, provider.ErrTemporary, "graph api request failed", err)
-	}
-	defer resp.Body.Close()
-
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
-	if err != nil {
-		return provider.NewError(providerName, provider.ErrTemporary, "read graph api response failed", err)
-	}
-
-	if resp.StatusCode >= 400 {
-		return classifyGraphError(resp.StatusCode, rawResp)
 	}
 
 	if out != nil {
@@ -229,6 +357,71 @@ func (c *Client) doJSON(ctx context.Context, method, endpoint, token string, req
 	}
 
 	return nil
+}
+
+func (c *Client) doRaw(ctx context.Context, method, endpoint, authHeader, contentType string, bodyReader io.Reader) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Authorization", authHeader)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, provider.NewError(providerName, provider.ErrTemporary, "graph api request failed", err)
+	}
+	defer resp.Body.Close()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+	if err != nil {
+		return nil, provider.NewError(providerName, provider.ErrTemporary, "read graph api response failed", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		return nil, classifyGraphError(resp.StatusCode, rawResp)
+	}
+
+	return rawResp, nil
+}
+
+func resolveNodeStatus(id string, status *struct {
+	VideoStatus     string `json:"video_status"`
+	ProcessingPhase struct {
+		Status string `json:"status"`
+	} `json:"processing_phase"`
+	PublishingPhase struct {
+		Status        string `json:"status"`
+		PublishStatus string `json:"publish_status"`
+	} `json:"publishing_phase"`
+}) string {
+	if status == nil {
+		if id != "" {
+			return "published"
+		}
+		return "unknown"
+	}
+
+	if status.PublishingPhase.Status == "complete" || status.PublishingPhase.PublishStatus == "published" {
+		return "published"
+	}
+
+	if status.VideoStatus == "error" || status.ProcessingPhase.Status == "error" || status.PublishingPhase.Status == "error" {
+		return "failed"
+	}
+
+	return "processing"
+}
+
+func normalizePermalink(permalink string) string {
+	if strings.HasPrefix(permalink, "/") {
+		return facebookWebRoot + permalink
+	}
+
+	return permalink
 }
 
 func classifyGraphError(status int, raw []byte) error {
