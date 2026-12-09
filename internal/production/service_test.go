@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -149,4 +150,25 @@ func TestResearchToProductionAndQCPipeline(t *testing.T) {
 	if got2.State != workflow.StateBlocked {
 		t.Fatalf("expected BLOCKED workflow state on invalid media, got %s", got2.State)
 	}
+}
+
+func TestValidateImageContent_WebPFallback(t *testing.T) {
+	stubProbe := ffmpeg.New("ffmpeg", "ffprobe").WithRunner(func(_ context.Context, _ string, _ []string) ([]byte, error) {
+		return []byte(`{"streams":[{"codec_type":"video","codec_name":"webp","width":498,"height":623}],"format":{"size":"1024"}}`), nil
+	})
+
+	svc := &Service{processor: stubProbe}
+	tmpPath := filepath.Join(t.TempDir(), "sample.webp")
+	// Minimal non-PNG file so stdlib image.DecodeConfig falls back to ffprobe.
+	if err := writeTestFile(tmpPath, []byte("RIFFxxxxWEBPVP8 ")); err != nil {
+		t.Fatalf("write webp fixture: %v", err)
+	}
+
+	if err := svc.validateImageContent(context.Background(), tmpPath); err != nil {
+		t.Fatalf("expected webp image to pass via ffprobe fallback, got %v", err)
+	}
+}
+
+func writeTestFile(path string, data []byte) error {
+	return os.WriteFile(path, data, 0o600)
 }
