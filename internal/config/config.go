@@ -74,7 +74,7 @@ func Load() (*Config, error) {
 		ChromeBin:        envString("MEDIASWARM_CHROME_BIN", ""),
 		FFmpegBin:        envString("MEDIASWARM_FFMPEG_BIN", "ffmpeg"),
 		FFprobeBin:       envString("MEDIASWARM_FFPROBE_BIN", "ffprobe"),
-		MetaAPIVersion:   envString("MEDIASWARM_META_API_VERSION", "v21.0"),
+		MetaAPIVersion:   envString("MEDIASWARM_META_API_VERSION", "v27.0"),
 		TelegramMode:     strings.ToLower(envString("MEDIASWARM_TELEGRAM_MODE", "polling")),
 		TelegramOwner:    tgOwner,
 		TelegramChatID:   tgChat,

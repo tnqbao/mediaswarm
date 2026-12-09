@@ -85,10 +85,13 @@ func (c *Client) Execute(ctx context.Context, req provider.AgentRequest) (provid
 	duration := time.Since(started)
 
 	if err != nil {
-		return provider.AgentResult{}, classifyError(execCtx, err, stderr)
+		return provider.AgentResult{}, classifyError(execCtx, err, stdout, stderr)
 	}
 
 	trimmed := bytes.TrimSpace(stdout)
+	if strings.Contains(strings.ToLower(string(trimmed)), "authentication required") {
+		return provider.AgentResult{}, provider.NewError(providerName, provider.ErrAuthRequired, "agy authentication required", nil)
+	}
 	if !json.Valid(trimmed) {
 		return provider.AgentResult{}, provider.NewError(providerName, provider.ErrUpstreamChanged, "agy returned non-JSON output", nil)
 	}
@@ -116,17 +119,17 @@ func defaultRunner(ctx context.Context, bin string, args []string, workDir strin
 	return stdout.buf.Bytes(), stderr.buf.Bytes(), err
 }
 
-func classifyError(ctx context.Context, err error, stderr []byte) error {
+func classifyError(ctx context.Context, err error, stdout, stderr []byte) error {
+	combined := strings.ToLower(string(stdout) + "\n" + string(stderr))
+	if strings.Contains(combined, "authentication required") || strings.Contains(combined, "login") || strings.Contains(combined, "unauthorized") {
+		return provider.NewError(providerName, provider.ErrAuthRequired, "agy authentication required", err)
+	}
+
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
 		return provider.NewError(providerName, provider.ErrTemporary, "agy execution timed out or cancelled", ctx.Err())
 	}
 
-	msg := strings.ToLower(string(stderr))
-	if strings.Contains(msg, "login") || strings.Contains(msg, "auth") || strings.Contains(msg, "unauthorized") {
-		return provider.NewError(providerName, provider.ErrAuthRequired, "agy authentication required", err)
-	}
-
-	if strings.Contains(msg, "quota") || strings.Contains(msg, "limit") {
+	if strings.Contains(combined, "quota") || strings.Contains(combined, "limit") {
 		return provider.NewError(providerName, provider.ErrQuotaExhausted, "agy quota or rate limit reached", err)
 	}
 
