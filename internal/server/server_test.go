@@ -21,7 +21,7 @@ func (s stubChecker) Ping(_ context.Context) error {
 func TestHealthEndpoints(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	srv := New(":0", stubChecker{}, logger)
+	srv := New(":0", stubChecker{}, nil, nil, logger)
 
 	liveReq := httptest.NewRequest(http.MethodGet, "/api/v1/health/live", nil)
 	liveRec := httptest.NewRecorder()
@@ -39,7 +39,7 @@ func TestHealthEndpoints(t *testing.T) {
 		t.Fatalf("expected 200 for ready, got %d", readyRec.Code)
 	}
 
-	unhealthy := New(":0", stubChecker{err: errors.New("db down")}, logger)
+	unhealthy := New(":0", stubChecker{err: errors.New("db down")}, nil, nil, logger)
 	failRec := httptest.NewRecorder()
 	unhealthy.Engine().ServeHTTP(failRec, readyReq)
 

@@ -48,6 +48,14 @@ func (d *DB) Close() error {
 	return d.sql.Close()
 }
 
+func (d *DB) SQL() *sql.DB {
+	if d == nil {
+		return nil
+	}
+
+	return d.sql
+}
+
 func (d *DB) Ping(ctx context.Context) error {
 	if d == nil || d.sql == nil {
 		return fmt.Errorf("database is not initialized")

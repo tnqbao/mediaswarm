@@ -9,9 +9,11 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/config"
 	"github.com/tnqbao/mediaswarm/internal/database"
 	"github.com/tnqbao/mediaswarm/internal/server"
+	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
 
 type DoctorReport struct {
@@ -54,7 +56,13 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		return fmt.Errorf("migrate up: %w", err)
 	}
 
-	srv := server.New(cfg.HTTPAddr, db, logger)
+	compStore := company.NewStore(db.SQL())
+	if err := compStore.EnsureSeeded(ctx); err != nil {
+		return fmt.Errorf("seed company: %w", err)
+	}
+
+	wfService := workflow.NewService(db.SQL())
+	srv := server.New(cfg.HTTPAddr, db, compStore, wfService, logger)
 	return srv.Start(ctx)
 }
 
