@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,13 +30,26 @@ type InlineButton struct {
 
 type Update struct {
 	UpdateID      int64          `json:"update_id"`
+	Message       *Message       `json:"message,omitempty"`
 	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
 }
 
+type Message struct {
+	MessageID int64  `json:"message_id"`
+	From      User   `json:"from"`
+	Chat      Chat   `json:"chat"`
+	Text      string `json:"text"`
+}
+
+type Chat struct {
+	ID int64 `json:"id"`
+}
+
 type CallbackQuery struct {
-	ID   string `json:"id"`
-	From User   `json:"from"`
-	Data string `json:"data"`
+	ID      string   `json:"id"`
+	From    User     `json:"from"`
+	Message *Message `json:"message,omitempty"`
+	Data    string   `json:"data"`
 }
 
 type User struct {
@@ -103,6 +120,14 @@ func (c *Client) SendMessage(ctx context.Context, text string, rows [][]InlineBu
 	return c.call(ctx, "sendMessage", payload, nil)
 }
 
+func (c *Client) SendPhoto(ctx context.Context, photoPath, caption string, rows [][]InlineButton) error {
+	return c.sendMedia(ctx, "sendPhoto", "photo", photoPath, caption, rows)
+}
+
+func (c *Client) SendVideo(ctx context.Context, videoPath, caption string, rows [][]InlineButton) error {
+	return c.sendMedia(ctx, "sendVideo", "video", videoPath, caption, rows)
+}
+
 func (c *Client) AnswerCallback(ctx context.Context, callbackID, text string) error {
 	return c.call(ctx, "answerCallbackQuery", map[string]any{
 		"callback_query_id": callbackID,
@@ -134,7 +159,87 @@ func (c *Client) ValidateCallback(cb *CallbackQuery) error {
 		return provider.NewError(providerName, provider.ErrPermissionDenied, "unauthorized telegram actor", nil)
 	}
 
+	if cb.Message != nil && c.allowedChatID != 0 && cb.Message.Chat.ID != c.allowedChatID {
+		return provider.NewError(providerName, provider.ErrPermissionDenied, "unauthorized telegram chat", nil)
+	}
+
 	return nil
+}
+
+func (c *Client) ValidateMessage(msg *Message) error {
+	if msg == nil {
+		return provider.NewError(providerName, provider.ErrInvalidInput, "message is nil", nil)
+	}
+
+	if c.allowedOwner == 0 || msg.From.ID != c.allowedOwner {
+		return provider.NewError(providerName, provider.ErrPermissionDenied, "unauthorized telegram actor", nil)
+	}
+
+	if c.allowedChatID != 0 && msg.Chat.ID != c.allowedChatID {
+		return provider.NewError(providerName, provider.ErrPermissionDenied, "unauthorized telegram chat", nil)
+	}
+
+	return nil
+}
+
+func (c *Client) sendMedia(ctx context.Context, method, fieldName, mediaPath, caption string, rows [][]InlineButton) error {
+	if c.token == "" {
+		return provider.NewError(providerName, provider.ErrAuthRequired, "telegram bot token is required", nil)
+	}
+
+	if c.allowedChatID == 0 {
+		return provider.NewError(providerName, provider.ErrInvalidInput, "allowed chat ID is not configured", nil)
+	}
+
+	file, err := os.Open(mediaPath)
+	if err != nil {
+		return provider.NewError(providerName, provider.ErrInvalidInput, "cannot open media file", err)
+	}
+	defer file.Close()
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+
+	_ = writer.WriteField("chat_id", strconv.FormatInt(c.allowedChatID, 10))
+	if strings.TrimSpace(caption) != "" {
+		_ = writer.WriteField("caption", caption)
+	}
+
+	if len(rows) > 0 {
+		markup, err := json.Marshal(map[string]any{"inline_keyboard": rows})
+		if err != nil {
+			return err
+		}
+		_ = writer.WriteField("reply_markup", string(markup))
+	}
+
+	part, err := writer.CreateFormFile(fieldName, filepath.Base(mediaPath))
+	if err != nil {
+		return err
+	}
+
+	if _, err := io.Copy(part, file); err != nil {
+		return err
+	}
+
+	if err := writer.Close(); err != nil {
+		return err
+	}
+
+	endpoint := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return provider.NewError(providerName, provider.ErrTemporary, "telegram media upload failed", err)
+	}
+	defer resp.Body.Close()
+
+	return decodeEnvelope(resp.Body, nil)
 }
 
 func (c *Client) call(ctx context.Context, method string, reqBody any, out any) error {
@@ -164,7 +269,11 @@ func (c *Client) call(ctx context.Context, method string, reqBody any, out any) 
 	}
 	defer resp.Body.Close()
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+	return decodeEnvelope(resp.Body, out)
+}
+
+func decodeEnvelope(r io.Reader, out any) error {
+	rawResp, err := io.ReadAll(io.LimitReader(r, maxRespBytes))
 	if err != nil {
 		return provider.NewError(providerName, provider.ErrTemporary, "read telegram response failed", err)
 	}
