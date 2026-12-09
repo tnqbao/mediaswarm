@@ -20,6 +20,11 @@ type RouteRegistrar interface {
 	RegisterRoutes(api *gin.RouterGroup)
 }
 
+// AdminRouteRegistrar mounts routes under /admin, the path used by the muse2api Chrome extension.
+type AdminRouteRegistrar interface {
+	RegisterAdminRoutes(admin *gin.RouterGroup)
+}
+
 type Server struct {
 	addr   string
 	engine *gin.Engine
@@ -51,6 +56,17 @@ func New(addr string, adminToken string, ready ReadinessChecker, logger *slog.Lo
 	}
 
 	return s
+}
+
+// MountAdmin registers /admin routes behind extension CORS and single-owner Bearer authentication.
+func (s *Server) MountAdmin(adminToken string, registrars ...AdminRouteRegistrar) {
+	admin := s.engine.Group("/admin", extensionCORS(), OwnerAuth(adminToken))
+	admin.OPTIONS("/*path", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, reg := range registrars {
+		if reg != nil {
+			reg.RegisterAdminRoutes(admin)
+		}
+	}
 }
 
 func (s *Server) Engine() *gin.Engine {
@@ -101,6 +117,30 @@ func (s *Server) healthReady(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "ready"})
+}
+
+// extensionCORS only allows browser-extension origins and answers preflight before auth runs.
+func extensionCORS() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		origin := c.GetHeader("Origin")
+		if !strings.HasPrefix(origin, "chrome-extension://") {
+			c.Next()
+			return
+		}
+
+		h := c.Writer.Header()
+		h.Set("Access-Control-Allow-Origin", origin)
+		h.Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		h.Set("Vary", "Origin")
+
+		if c.Request.Method == http.MethodOptions {
+			c.AbortWithStatus(http.StatusNoContent)
+			return
+		}
+
+		c.Next()
+	}
 }
 
 func requestIDMiddleware() gin.HandlerFunc {
