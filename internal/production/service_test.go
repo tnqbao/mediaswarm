@@ -172,3 +172,34 @@ func TestValidateImageContent_WebPFallback(t *testing.T) {
 func writeTestFile(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o600)
 }
+
+type delayedMuseDriver struct {
+	pollsUntilDone int
+	polls          int
+}
+
+func (d *delayedMuseDriver) Health(_ context.Context) (provider.ProviderHealth, error) {
+	return provider.ProviderHealth{Provider: "muse", Readiness: provider.ReadinessReady}, nil
+}
+
+func (d *delayedMuseDriver) Submit(_ context.Context, _ provider.GenerationRequest) (provider.GenerationJob, error) {
+	return provider.GenerationJob{ProviderJobID: "job-slow", Status: "running"}, nil
+}
+
+func (d *delayedMuseDriver) Status(_ context.Context, id string) (provider.GenerationJob, error) {
+	d.polls++
+	if d.polls < d.pollsUntilDone {
+		return provider.GenerationJob{ProviderJobID: id, Status: "running"}, nil
+	}
+	return provider.GenerationJob{ProviderJobID: id, Status: "completed"}, nil
+}
+
+func TestAwaitCompletionExceedsOldTenPollLimit(t *testing.T) {
+	driver := &delayedMuseDriver{pollsUntilDone: 15}
+	svc := (&Service{media: muse.New(driver, nil)}).WithPolling(time.Millisecond, 5*time.Second)
+
+	job, err := svc.awaitCompletion(context.Background(), provider.GenerationJob{ProviderJobID: "job-slow", Status: "running"})
+	if err != nil || job.Status != "completed" || driver.polls != 15 {
+		t.Fatalf("expected completion after 15 polls, got job=%+v polls=%d err=%v", job, driver.polls, err)
+	}
+}
