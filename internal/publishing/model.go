@@ -41,8 +41,6 @@ type PublishInput struct {
 	WorkflowID     string `json:"workflow_id"`
 	RevisionID     string `json:"revision_id"`
 	ExternalPageID string `json:"external_page_id,omitempty"`
-	Caption        string `json:"caption"`
-	MediaPath      string `json:"media_path"`
 	IsReel         bool   `json:"is_reel"`
 }
 

@@ -98,7 +98,7 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 
 	// 2. Unapproved workflow must be rejected.
 	wfUnapproved, _ := wfSvc.CreateWorkflow(ctx, chID, nil)
-	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfUnapproved.ID, RevisionID: "rev-1", Caption: "no", MediaPath: "x"}); err == nil {
+	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfUnapproved.ID, RevisionID: "rev-1"}); err == nil {
 		t.Fatal("expected publish rejection for unapproved workflow")
 	}
 
@@ -107,19 +107,14 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 	_ = os.WriteFile(imgPath, []byte("jpeg-bytes"), 0o600)
 	wfPhoto, revPhoto := createApprovedWorkflowWithArtifact(t, ctx, db.SQL(), wfSvc, chID, "Hello Facebook", imgPath)
 
-	// Unapproved caption must be rejected.
-	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfPhoto.ID, RevisionID: revPhoto.ID, Caption: "Tampered caption", MediaPath: imgPath}); err == nil {
-		t.Fatal("expected rejection for unapproved caption")
-	}
-
 	// Wrong destination Page must be rejected.
-	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfPhoto.ID, RevisionID: revPhoto.ID, ExternalPageID: "wrong-page", Caption: "Hello Facebook", MediaPath: imgPath}); err == nil {
+	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfPhoto.ID, RevisionID: revPhoto.ID, ExternalPageID: "wrong-page"}); err == nil {
 		t.Fatal("expected rejection for wrong destination Page")
 	}
 
 	// Modified artifact on disk must be rejected.
 	_ = os.WriteFile(imgPath, []byte("tampered-bytes"), 0o600)
-	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfPhoto.ID, RevisionID: revPhoto.ID, Caption: "Hello Facebook", MediaPath: imgPath}); err == nil {
+	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfPhoto.ID, RevisionID: revPhoto.ID}); err == nil {
 		t.Fatal("expected rejection for modified artifact hash")
 	}
 	_ = os.WriteFile(imgPath, []byte("jpeg-bytes"), 0o600)
@@ -128,8 +123,6 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 		WorkflowID:     wfPhoto.ID,
 		RevisionID:     revPhoto.ID,
 		ExternalPageID: "page-100",
-		Caption:        "Hello Facebook",
-		MediaPath:      imgPath,
 	})
 	if err != nil || pub.State != "published" || pub.RemoteID != "page-100_ph-1" {
 		t.Fatalf("photo publish failed: %+v err=%v", pub, err)
@@ -153,8 +146,6 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 	reelPub, err := svc.PublishApproved(ctx, PublishInput{
 		WorkflowID: wfReel.ID,
 		RevisionID: revReel.ID,
-		Caption:    "Hello Reel",
-		MediaPath:  vidPath,
 		IsReel:     true,
 	})
 	if err != nil || reelPub.State != "processing" || reelPub.RemoteID != "vid-99" {

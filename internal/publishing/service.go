@@ -65,7 +65,7 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 		return Publication{}, err
 	}
 
-	caption, mediaPath, err := verifyApprovedPayloadAndArtifact(approved, input)
+	caption, mediaPath, err := verifyApprovedPayloadAndArtifact(approved)
 	if err != nil {
 		return Publication{}, err
 	}
@@ -196,7 +196,7 @@ func (s *Service) CollectInsights(ctx context.Context, publicationID string) ([]
 	return s.repo.SaveInsights(ctx, pub.ID, pub.ChannelID, snap)
 }
 
-func verifyApprovedPayloadAndArtifact(approved ApprovedRevision, input PublishInput) (string, string, error) {
+func verifyApprovedPayloadAndArtifact(approved ApprovedRevision) (string, string, error) {
 	sum := sha256.Sum256([]byte(approved.PayloadJSON))
 	if hex.EncodeToString(sum[:]) != approved.Digest {
 		return "", "", ErrApprovalMismatch
@@ -209,24 +209,20 @@ func verifyApprovedPayloadAndArtifact(approved ApprovedRevision, input PublishIn
 		return "", "", fmt.Errorf("parse approved revision payload: %w", err)
 	}
 
-	caption := payload.Caption
-	if strings.TrimSpace(input.Caption) != "" && input.Caption != caption {
+	if strings.TrimSpace(payload.Caption) == "" {
 		return "", "", ErrCaptionMismatch
 	}
 
-	mediaPath := approved.ArtifactPath
-	if mediaPath == "" {
-		mediaPath = input.MediaPath
+	if strings.TrimSpace(approved.ArtifactPath) == "" || strings.TrimSpace(approved.ArtifactSHA256) == "" {
+		return "", "", ErrArtifactTampered
 	}
 
-	if approved.ArtifactSHA256 != "" {
-		actualHash, err := hashFileSHA256(mediaPath)
-		if err != nil || actualHash != approved.ArtifactSHA256 {
-			return "", "", ErrArtifactTampered
-		}
+	actualHash, err := hashFileSHA256(approved.ArtifactPath)
+	if err != nil || actualHash != approved.ArtifactSHA256 {
+		return "", "", ErrArtifactTampered
 	}
 
-	return caption, mediaPath, nil
+	return payload.Caption, approved.ArtifactPath, nil
 }
 
 func hashFileSHA256(path string) (string, error) {
