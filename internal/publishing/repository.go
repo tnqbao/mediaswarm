@@ -1,0 +1,320 @@
+package publishing
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/tnqbao/mediaswarm/internal/provider"
+)
+
+var (
+	ErrNotFound         = errors.New("publishing record not found")
+	ErrAlreadyPublished = errors.New("workflow revision already has a publication record")
+	ErrPageNotConnected = errors.New("no Facebook Page connected for channel")
+)
+
+type Repository struct {
+	db   *sql.DB
+	aead cipher.AEAD
+}
+
+func NewRepository(db *sql.DB, masterKey []byte) (*Repository, error) {
+	if len(masterKey) != 32 {
+		return nil, fmt.Errorf("publishing repository requires a 32-byte master key, got %d", len(masterKey))
+	}
+
+	block, err := aes.NewCipher(masterKey)
+	if err != nil {
+		return nil, fmt.Errorf("init aes cipher: %w", err)
+	}
+
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("init aes-gcm: %w", err)
+	}
+
+	return &Repository{db: db, aead: aead}, nil
+}
+
+func (r *Repository) UpsertPageConnection(ctx context.Context, channelID, externalPageID, accessToken string, caps provider.Capabilities) (PageConnection, error) {
+	sealedToken, err := r.encryptToken(accessToken)
+	if err != nil {
+		return PageConnection{}, err
+	}
+
+	capsJSON, err := json.Marshal(caps)
+	if err != nil {
+		return PageConnection{}, fmt.Errorf("marshal capabilities: %w", err)
+	}
+
+	id := uuid.NewString()
+	_, err = r.db.ExecContext(
+		ctx,
+		`INSERT INTO channel_connections (id, channel_id, platform, external_page_id, credential_ref, capability_snapshot)
+		 VALUES (?, ?, 'facebook', ?, ?, ?)
+		 ON CONFLICT (platform, external_page_id) DO UPDATE SET
+		   channel_id = excluded.channel_id,
+		   credential_ref = excluded.credential_ref,
+		   capability_snapshot = excluded.capability_snapshot`,
+		id, channelID, externalPageID, sealedToken, string(capsJSON),
+	)
+	if err != nil {
+		return PageConnection{}, fmt.Errorf("upsert channel connection: %w", err)
+	}
+
+	return r.GetPageByChannel(ctx, channelID)
+}
+
+func (r *Repository) GetPageByChannel(ctx context.Context, channelID string) (PageConnection, error) {
+	var conn PageConnection
+	var capsRaw string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT id, channel_id, platform, external_page_id, capability_snapshot
+		 FROM channel_connections WHERE channel_id = ? AND platform = 'facebook' LIMIT 1`,
+		channelID,
+	).Scan(&conn.ID, &conn.ChannelID, &conn.Platform, &conn.ExternalPageID, &capsRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PageConnection{}, ErrPageNotConnected
+	}
+	if err != nil {
+		return PageConnection{}, fmt.Errorf("get page connection: %w", err)
+	}
+
+	_ = json.Unmarshal([]byte(capsRaw), &conn.Capabilities)
+	return conn, nil
+}
+
+func (r *Repository) GetProviderChannel(ctx context.Context, channelID string) (provider.Channel, error) {
+	var ch provider.Channel
+	var sealedToken string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT channel_id, external_page_id, credential_ref
+		 FROM channel_connections WHERE channel_id = ? AND platform = 'facebook' LIMIT 1`,
+		channelID,
+	).Scan(&ch.ID, &ch.ExternalPageID, &sealedToken)
+	if errors.Is(err, sql.ErrNoRows) {
+		return provider.Channel{}, ErrPageNotConnected
+	}
+	if err != nil {
+		return provider.Channel{}, fmt.Errorf("load channel credentials: %w", err)
+	}
+
+	token, err := r.decryptToken(sealedToken)
+	if err != nil {
+		return provider.Channel{}, err
+	}
+
+	ch.AccessToken = token
+	return ch, nil
+}
+
+func (r *Repository) ListPages(ctx context.Context) ([]PageConnection, error) {
+	rows, err := r.db.QueryContext(
+		ctx,
+		`SELECT id, channel_id, platform, external_page_id, capability_snapshot
+		 FROM channel_connections WHERE platform = 'facebook' ORDER BY external_page_id ASC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list page connections: %w", err)
+	}
+	defer rows.Close()
+
+	var out []PageConnection
+	for rows.Next() {
+		var conn PageConnection
+		var capsRaw string
+		if err := rows.Scan(&conn.ID, &conn.ChannelID, &conn.Platform, &conn.ExternalPageID, &capsRaw); err != nil {
+			return nil, fmt.Errorf("scan page connection: %w", err)
+		}
+		_ = json.Unmarshal([]byte(capsRaw), &conn.Capabilities)
+		out = append(out, conn)
+	}
+
+	return out, rows.Err()
+}
+
+func (r *Repository) CreatePublicationAndAttempt(ctx context.Context, workflowID, revisionID, channelID, phase string) (Publication, string, error) {
+	pubID := uuid.NewString()
+	attemptID := uuid.NewString()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Publication{}, "", fmt.Errorf("begin publication tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO publications (id, workflow_id, final_revision_id, channel_id, state, remote_ids_json)
+		 VALUES (?, ?, ?, ?, 'publishing', '{}')`,
+		pubID, workflowID, revisionID, channelID,
+	)
+	if err != nil {
+		return Publication{}, "", fmt.Errorf("%w: %v", ErrAlreadyPublished, err)
+	}
+
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO publication_attempts (id, publication_id, attempt_no, request_id, phase, outcome, created_at)
+		 VALUES (?, ?, 1, ?, ?, 'in_flight', ?)`,
+		attemptID, pubID, attemptID, phase, now,
+	)
+	if err != nil {
+		return Publication{}, "", fmt.Errorf("insert publication attempt: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Publication{}, "", fmt.Errorf("commit publication tx: %w", err)
+	}
+
+	return Publication{
+		ID:              pubID,
+		WorkflowID:      workflowID,
+		FinalRevisionID: revisionID,
+		ChannelID:       channelID,
+		State:           "publishing",
+	}, attemptID, nil
+}
+
+func (r *Repository) UpdatePublicationResult(ctx context.Context, pubID, attemptID, state, remoteID, permalink, outcome string) error {
+	remoteMeta, _ := json.Marshal(map[string]string{
+		"remote_id": remoteID,
+		"permalink": permalink,
+	})
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update publication tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE publications SET state = ?, remote_ids_json = ? WHERE id = ?`,
+		state, string(remoteMeta), pubID,
+	)
+	if err != nil {
+		return fmt.Errorf("update publication: %w", err)
+	}
+
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+
+	if attemptID != "" {
+		_, err = tx.ExecContext(
+			ctx,
+			`UPDATE publication_attempts SET remote_id = ?, outcome = ? WHERE id = ?`,
+			remoteID, outcome, attemptID,
+		)
+		if err != nil {
+			return fmt.Errorf("update publication attempt: %w", err)
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (r *Repository) GetPublication(ctx context.Context, pubID string) (Publication, error) {
+	var pub Publication
+	var remoteRaw string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT id, workflow_id, final_revision_id, channel_id, schedule_at, state, remote_ids_json
+		 FROM publications WHERE id = ?`,
+		pubID,
+	).Scan(&pub.ID, &pub.WorkflowID, &pub.FinalRevisionID, &pub.ChannelID, &pub.ScheduleAt, &pub.State, &remoteRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Publication{}, ErrNotFound
+	}
+	if err != nil {
+		return Publication{}, fmt.Errorf("get publication: %w", err)
+	}
+
+	var meta struct {
+		RemoteID  string `json:"remote_id"`
+		Permalink string `json:"permalink"`
+	}
+	_ = json.Unmarshal([]byte(remoteRaw), &meta)
+	pub.RemoteID = meta.RemoteID
+	pub.Permalink = meta.Permalink
+
+	return pub, nil
+}
+
+func (r *Repository) SaveInsights(ctx context.Context, pubID, channelID string, snap provider.InsightsSnapshot) ([]InsightRecord, error) {
+	collected := snap.CollectedAt.UTC().Format(time.RFC3339)
+	period := snap.Period
+	if period == "" {
+		period = "lifetime"
+	}
+
+	var records []InsightRecord
+	for metric, val := range snap.Metrics {
+		rec := InsightRecord{
+			ID:            uuid.NewString(),
+			PublicationID: pubID,
+			ChannelID:     channelID,
+			Metric:        metric,
+			Value:         val,
+			Period:        period,
+			CollectedAt:   collected,
+		}
+
+		_, err := r.db.ExecContext(
+			ctx,
+			`INSERT INTO insights (id, publication_id, channel_id, metric, value, period, collected_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			rec.ID, rec.PublicationID, rec.ChannelID, rec.Metric, rec.Value, rec.Period, rec.CollectedAt,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("insert insight %s: %w", metric, err)
+		}
+
+		records = append(records, rec)
+	}
+
+	return records, nil
+}
+
+func (r *Repository) encryptToken(plaintext string) (string, error) {
+	nonce := make([]byte, r.aead.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", fmt.Errorf("generate token nonce: %w", err)
+	}
+
+	sealed := r.aead.Seal(nonce, nonce, []byte(plaintext), nil)
+	return base64.StdEncoding.EncodeToString(sealed), nil
+}
+
+func (r *Repository) decryptToken(encoded string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", fmt.Errorf("decode encrypted page token: %w", err)
+	}
+
+	nonceSize := r.aead.NonceSize()
+	if len(raw) < nonceSize {
+		return "", fmt.Errorf("corrupted encrypted page token")
+	}
+
+	plain, err := r.aead.Open(nil, raw[:nonceSize], raw[nonceSize:], nil)
+	if err != nil {
+		return "", fmt.Errorf("decrypt page token: %w", err)
+	}
+
+	return string(plain), nil
+}
