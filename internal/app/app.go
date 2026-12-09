@@ -15,11 +15,17 @@ import (
 	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/config"
 	"github.com/tnqbao/mediaswarm/internal/database"
+	"github.com/tnqbao/mediaswarm/internal/media/ffmpeg"
+	"github.com/tnqbao/mediaswarm/internal/production"
 	"github.com/tnqbao/mediaswarm/internal/provider/facebook"
 	"github.com/tnqbao/mediaswarm/internal/provider/muse"
+	"github.com/tnqbao/mediaswarm/internal/provider/news"
 	"github.com/tnqbao/mediaswarm/internal/provider/telegram"
 	"github.com/tnqbao/mediaswarm/internal/publishing"
+	"github.com/tnqbao/mediaswarm/internal/research"
+	"github.com/tnqbao/mediaswarm/internal/scheduler"
 	"github.com/tnqbao/mediaswarm/internal/server"
+	"github.com/tnqbao/mediaswarm/internal/task"
 	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
 
@@ -91,6 +97,27 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		return err
 	}
 	defer museDriver.Shutdown()
+
+	_ = research.NewService(research.NewRepository(db.SQL()), wfSvc, news.New())
+	_ = production.NewService(
+		production.NewRepository(db.SQL()),
+		wfSvc,
+		muse.New(museDriver, nil),
+		ffmpeg.New(cfg.FFmpegBin, cfg.FFprobeBin),
+		cfg.DataDir,
+	)
+
+	taskQueue := task.NewQueue(db.SQL())
+	schedRunner := scheduler.NewRunner(taskQueue, compRepo, map[string]scheduler.TaskHandler{
+		"reconcile": func(runCtx context.Context, t task.Task) error {
+			_, err := pubSvc.ReconcilePublication(runCtx, t.WorkflowID)
+			return err
+		},
+	}, scheduler.Config{
+		Workers:     cfg.MuseConcurrency,
+		MaxAttempts: cfg.MaxStageAttempts,
+	}, logger)
+	go schedRunner.Start(ctx)
 
 	if cfg.TelegramBotToken != "" && cfg.TelegramMode == "polling" && cfg.TelegramOwner != 0 {
 		tgClient := telegram.New(cfg.TelegramBotToken, cfg.TelegramOwner, cfg.TelegramChatID)
