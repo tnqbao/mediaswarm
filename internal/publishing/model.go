@@ -38,9 +38,18 @@ type ConnectPageInput struct {
 }
 
 type PublishInput struct {
-	WorkflowID string `json:"workflow_id"`
-	RevisionID string `json:"revision_id"`
-	Caption    string `json:"caption"`
-	MediaPath  string `json:"media_path"`
-	IsReel     bool   `json:"is_reel"`
+	WorkflowID     string `json:"workflow_id"`
+	RevisionID     string `json:"revision_id"`
+	ExternalPageID string `json:"external_page_id,omitempty"`
+	Caption        string `json:"caption"`
+	MediaPath      string `json:"media_path"`
+	IsReel         bool   `json:"is_reel"`
+}
+
+type ApprovedRevision struct {
+	RevisionID     string
+	PayloadJSON    string
+	Digest         string
+	ArtifactPath   string
+	ArtifactSHA256 string
 }

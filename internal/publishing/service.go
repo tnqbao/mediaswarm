@@ -2,8 +2,13 @@ package publishing
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"github.com/tnqbao/mediaswarm/internal/provider"
@@ -55,9 +60,23 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 		return Publication{}, fmt.Errorf("workflow must be FINAL_APPROVED or SCHEDULED before publishing, got %s", wf.State)
 	}
 
+	approved, err := s.repo.LoadGate2Approved(ctx, wf.ID, input.RevisionID)
+	if err != nil {
+		return Publication{}, err
+	}
+
+	caption, mediaPath, err := verifyApprovedPayloadAndArtifact(approved, input)
+	if err != nil {
+		return Publication{}, err
+	}
+
 	ch, err := s.repo.GetProviderChannel(ctx, wf.ChannelID)
 	if err != nil {
 		return Publication{}, err
+	}
+
+	if input.ExternalPageID != "" && input.ExternalPageID != ch.ExternalPageID {
+		return Publication{}, ErrWrongPage
 	}
 
 	if wf.State == workflow.StateFinalApproved {
@@ -77,7 +96,7 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 		phase = "reel"
 	}
 
-	pub, attemptID, err := s.repo.CreatePublicationAndAttempt(ctx, wf.ID, input.RevisionID, wf.ChannelID, phase)
+	pub, attemptID, err := s.repo.CreatePublicationAndAttempt(ctx, wf.ID, approved.RevisionID, wf.ChannelID, phase)
 	if err != nil {
 		return Publication{}, err
 	}
@@ -85,8 +104,8 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 	receipt, pubErr := s.fb.Publish(ctx, provider.PublicationRequest{
 		Channel:   ch,
 		AttemptID: attemptID,
-		Caption:   input.Caption,
-		MediaPath: input.MediaPath,
+		Caption:   caption,
+		MediaPath: mediaPath,
 		IsReel:    input.IsReel,
 	})
 	if pubErr != nil {
@@ -175,6 +194,54 @@ func (s *Service) CollectInsights(ctx context.Context, publicationID string) ([]
 	}
 
 	return s.repo.SaveInsights(ctx, pub.ID, pub.ChannelID, snap)
+}
+
+func verifyApprovedPayloadAndArtifact(approved ApprovedRevision, input PublishInput) (string, string, error) {
+	sum := sha256.Sum256([]byte(approved.PayloadJSON))
+	if hex.EncodeToString(sum[:]) != approved.Digest {
+		return "", "", ErrApprovalMismatch
+	}
+
+	var payload struct {
+		Caption string `json:"caption"`
+	}
+	if err := json.Unmarshal([]byte(approved.PayloadJSON), &payload); err != nil {
+		return "", "", fmt.Errorf("parse approved revision payload: %w", err)
+	}
+
+	caption := payload.Caption
+	if strings.TrimSpace(input.Caption) != "" && input.Caption != caption {
+		return "", "", ErrCaptionMismatch
+	}
+
+	mediaPath := approved.ArtifactPath
+	if mediaPath == "" {
+		mediaPath = input.MediaPath
+	}
+
+	if approved.ArtifactSHA256 != "" {
+		actualHash, err := hashFileSHA256(mediaPath)
+		if err != nil || actualHash != approved.ArtifactSHA256 {
+			return "", "", ErrArtifactTampered
+		}
+	}
+
+	return caption, mediaPath, nil
+}
+
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (s *Service) handlePublishError(ctx context.Context, wf workflow.Workflow, pub Publication, attemptID string, pubErr error) (Publication, error) {

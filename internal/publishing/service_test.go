@@ -3,6 +3,7 @@ package publishing
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -102,15 +103,33 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 	}
 
 	// 3. Approved Photo workflow publishes to PUBLISHED and collects insights.
-	wfPhoto, revPhoto := createApprovedWorkflow(t, ctx, wfSvc, chID)
 	imgPath := filepath.Join(t.TempDir(), "img.jpg")
+	_ = os.WriteFile(imgPath, []byte("jpeg-bytes"), 0o600)
+	wfPhoto, revPhoto := createApprovedWorkflowWithArtifact(t, ctx, db.SQL(), wfSvc, chID, "Hello Facebook", imgPath)
+
+	// Unapproved caption must be rejected.
+	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfPhoto.ID, RevisionID: revPhoto.ID, Caption: "Tampered caption", MediaPath: imgPath}); err == nil {
+		t.Fatal("expected rejection for unapproved caption")
+	}
+
+	// Wrong destination Page must be rejected.
+	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfPhoto.ID, RevisionID: revPhoto.ID, ExternalPageID: "wrong-page", Caption: "Hello Facebook", MediaPath: imgPath}); err == nil {
+		t.Fatal("expected rejection for wrong destination Page")
+	}
+
+	// Modified artifact on disk must be rejected.
+	_ = os.WriteFile(imgPath, []byte("tampered-bytes"), 0o600)
+	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfPhoto.ID, RevisionID: revPhoto.ID, Caption: "Hello Facebook", MediaPath: imgPath}); err == nil {
+		t.Fatal("expected rejection for modified artifact hash")
+	}
 	_ = os.WriteFile(imgPath, []byte("jpeg-bytes"), 0o600)
 
 	pub, err := svc.PublishApproved(ctx, PublishInput{
-		WorkflowID: wfPhoto.ID,
-		RevisionID: revPhoto.ID,
-		Caption:    "Hello Facebook",
-		MediaPath:  imgPath,
+		WorkflowID:     wfPhoto.ID,
+		RevisionID:     revPhoto.ID,
+		ExternalPageID: "page-100",
+		Caption:        "Hello Facebook",
+		MediaPath:      imgPath,
 	})
 	if err != nil || pub.State != "published" || pub.RemoteID != "page-100_ph-1" {
 		t.Fatalf("photo publish failed: %+v err=%v", pub, err)
@@ -127,9 +146,9 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 	}
 
 	// 4. Approved Reel workflow starts as processing and reconciles to PUBLISHED.
-	wfReel, revReel := createApprovedWorkflow(t, ctx, wfSvc, chID)
 	vidPath := filepath.Join(t.TempDir(), "reel.mp4")
 	_ = os.WriteFile(vidPath, []byte("mp4-bytes"), 0o600)
+	wfReel, revReel := createApprovedWorkflowWithArtifact(t, ctx, db.SQL(), wfSvc, chID, "Hello Reel", vidPath)
 
 	reelPub, err := svc.PublishApproved(ctx, PublishInput{
 		WorkflowID: wfReel.ID,
@@ -153,7 +172,7 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 	}
 }
 
-func createApprovedWorkflow(t *testing.T, ctx context.Context, wfSvc *workflow.Service, chID string) (workflow.Workflow, workflow.Revision) {
+func createApprovedWorkflowWithArtifact(t *testing.T, ctx context.Context, sqlDB *sql.DB, wfSvc *workflow.Service, chID, caption, mediaPath string) (workflow.Workflow, workflow.Revision) {
 	t.Helper()
 	wf, _ := wfSvc.CreateWorkflow(ctx, chID, nil)
 	wf, _ = wfSvc.Transition(ctx, wf.ID, wf.Version, workflow.StateResearching)
@@ -162,10 +181,20 @@ func createApprovedWorkflow(t *testing.T, ctx context.Context, wfSvc *workflow.S
 	wf, _ = wfSvc.RecordApproval(ctx, wf.ID, workflow.ApprovalInput{Gate: "gate1", RevisionID: prop.ID, Digest: prop.Digest, Decision: "approve", OperatorID: "owner"})
 	wf, _ = wfSvc.Transition(ctx, wf.ID, wf.Version, workflow.StateCreating)
 	wf, _ = wfSvc.Transition(ctx, wf.ID, wf.Version, workflow.StateProducing)
-	finalRev, _ := wfSvc.CreateRevision(ctx, wf.ID, "final", &prop.ID, `{"caption":"test"}`)
+	finalRev, _ := wfSvc.CreateRevision(ctx, wf.ID, "final", &prop.ID, `{"caption":"`+caption+`"}`)
+
+	hash, err := hashFileSHA256(mediaPath)
+	if err != nil {
+		t.Fatalf("hash artifact: %v", err)
+	}
+	_, err = sqlDB.ExecContext(ctx, `INSERT INTO artifacts (id, revision_id, storage_key, sha256, mime, size, created_at) VALUES (?, ?, ?, ?, 'image/jpeg', 10, '2026-12-10T00:00:00Z')`, "art-"+finalRev.ID, finalRev.ID, mediaPath, hash)
+	if err != nil {
+		t.Fatalf("insert artifact: %v", err)
+	}
+
 	wf, _ = wfSvc.Transition(ctx, wf.ID, wf.Version, workflow.StateQCReview)
 	wf, _ = wfSvc.Transition(ctx, wf.ID, wf.Version, workflow.StateFinalReviewPending)
-	wf, err := wfSvc.RecordApproval(ctx, wf.ID, workflow.ApprovalInput{Gate: "gate2", RevisionID: finalRev.ID, Digest: finalRev.Digest, Decision: "approve", OperatorID: "owner"})
+	wf, err = wfSvc.RecordApproval(ctx, wf.ID, workflow.ApprovalInput{Gate: "gate2", RevisionID: finalRev.ID, Digest: finalRev.Digest, Decision: "approve", OperatorID: "owner"})
 	if err != nil || wf.State != workflow.StateFinalApproved {
 		t.Fatalf("failed to prepare FINAL_APPROVED workflow: state=%s err=%v", wf.State, err)
 	}
