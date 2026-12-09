@@ -37,7 +37,7 @@ func setupTestDB(t *testing.T) (*database.DB, string) {
 
 func TestWorkflowTransitionsAndApprovals(t *testing.T) {
 	db, channelID := setupTestDB(t)
-	svc := NewService(db.SQL())
+	svc := NewService(NewRepository(db.SQL()))
 	ctx := context.Background()
 
 	wf, err := svc.CreateWorkflow(ctx, channelID, nil)
@@ -65,9 +65,14 @@ func TestWorkflowTransitionsAndApprovals(t *testing.T) {
 		t.Fatalf("Transition to IDEA_REVIEW_PENDING failed: %v", err)
 	}
 
-	rev, err := svc.CreateRevision(ctx, wf.ID, "proposal", nil, 1, `{"idea":"Go 1.25"}`)
-	if err != nil {
-		t.Fatalf("CreateRevision failed: %v", err)
+	// Direct transition to IDEA_APPROVED without approval record must fail
+	if _, err := svc.Transition(ctx, wf.ID, wf.Version, StateIdeaApproved); !errors.Is(err, ErrApprovalRequired) {
+		t.Fatalf("expected ErrApprovalRequired, got %v", err)
+	}
+
+	rev, err := svc.CreateRevision(ctx, wf.ID, "proposal", nil, `{"idea":"Go 1.25"}`)
+	if err != nil || rev.RevisionNo != 1 {
+		t.Fatalf("CreateRevision failed: rev=%+v err=%v", rev, err)
 	}
 
 	// Digest mismatch must fail

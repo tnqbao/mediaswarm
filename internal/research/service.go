@@ -2,11 +2,9 @@ package research
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"time"
+	"fmt"
 
-	"github.com/google/uuid"
 	"github.com/tnqbao/mediaswarm/internal/provider"
 	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
@@ -23,13 +21,13 @@ type Proposal struct {
 }
 
 type Service struct {
-	db        *sql.DB
+	repo      *Repository
 	workflows *workflow.Service
 	provider  provider.ResearchProvider
 }
 
-func NewService(db *sql.DB, workflows *workflow.Service, rp provider.ResearchProvider) *Service {
-	return &Service{db: db, workflows: workflows, provider: rp}
+func NewService(repo *Repository, workflows *workflow.Service, rp provider.ResearchProvider) *Service {
+	return &Service{repo: repo, workflows: workflows, provider: rp}
 }
 
 func (s *Service) Run(ctx context.Context, workflowID string, req provider.ResearchRequest, proposal Proposal) (workflow.Revision, error) {
@@ -45,11 +43,11 @@ func (s *Service) Run(ctx context.Context, workflowID string, req provider.Resea
 
 	records, err := s.provider.Search(ctx, req)
 	if err != nil {
-		return workflow.Revision{}, err
+		return workflow.Revision{}, fmt.Errorf("research search: %w", err)
 	}
 
 	for _, rec := range records {
-		if err := s.persistSource(ctx, workflowID, rec); err != nil {
+		if err := s.repo.PersistWorkflowSource(ctx, workflowID, rec); err != nil {
 			return workflow.Revision{}, err
 		}
 
@@ -58,10 +56,10 @@ func (s *Service) Run(ctx context.Context, workflowID string, req provider.Resea
 
 	payload, err := json.Marshal(proposal)
 	if err != nil {
-		return workflow.Revision{}, err
+		return workflow.Revision{}, fmt.Errorf("marshal proposal: %w", err)
 	}
 
-	rev, err := s.workflows.CreateRevision(ctx, wf.ID, "proposal", nil, 1, string(payload))
+	rev, err := s.workflows.CreateRevision(ctx, wf.ID, "proposal", nil, string(payload))
 	if err != nil {
 		return workflow.Revision{}, err
 	}
@@ -71,30 +69,4 @@ func (s *Service) Run(ctx context.Context, workflowID string, req provider.Resea
 	}
 
 	return rev, nil
-}
-
-func (s *Service) persistSource(ctx context.Context, workflowID string, rec provider.SourceRecord) error {
-	sourceID := uuid.NewString()
-	observedAt := rec.ObservedAt.UTC().Format(time.RFC3339)
-
-	_, err := s.db.ExecContext(
-		ctx,
-		`INSERT OR IGNORE INTO sources (id, canonical_url, publisher, observed_at, metadata_json) VALUES (?, ?, ?, ?, '{}')`,
-		sourceID, rec.CanonicalURL, rec.Publisher, observedAt,
-	)
-	if err != nil {
-		return err
-	}
-
-	var existingID string
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM sources WHERE canonical_url = ?`, rec.CanonicalURL).Scan(&existingID); err != nil {
-		return err
-	}
-
-	_, err = s.db.ExecContext(
-		ctx,
-		`INSERT OR IGNORE INTO workflow_sources (workflow_id, source_id, purpose) VALUES (?, ?, 'research')`,
-		workflowID, existingID,
-	)
-	return err
 }

@@ -4,39 +4,26 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 )
 
-type Company struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Timezone string `json:"timezone"`
-	Status   string `json:"status"`
-}
+var ErrNotFound = errors.New("company not found")
 
-type Channel struct {
-	ID          string `json:"id"`
-	CompanyID   string `json:"company_id"`
-	Key         string `json:"key"`
-	Topic       string `json:"topic"`
-	DailyTarget int    `json:"daily_target"`
-	Enabled     bool   `json:"enabled"`
-}
-
-type Store struct {
+type Repository struct {
 	db *sql.DB
 }
 
-func NewStore(db *sql.DB) *Store {
-	return &Store{db: db}
+func NewRepository(db *sql.DB) *Repository {
+	return &Repository{db: db}
 }
 
-func (s *Store) EnsureSeeded(ctx context.Context) error {
+func (r *Repository) EnsureSeeded(ctx context.Context) error {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM companies`).Scan(&count); err != nil {
-		return err
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM companies`).Scan(&count); err != nil {
+		return fmt.Errorf("count companies: %w", err)
 	}
 
 	if count > 0 {
@@ -46,9 +33,9 @@ func (s *Store) EnsureSeeded(ctx context.Context) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	compID := uuid.NewString()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("begin seed tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -58,7 +45,7 @@ func (s *Store) EnsureSeeded(ctx context.Context) error {
 		compID, now, now,
 	)
 	if err != nil {
-		return err
+		return fmt.Errorf("insert default company: %w", err)
 	}
 
 	if err := seedDepartments(ctx, tx, compID); err != nil {
@@ -72,30 +59,49 @@ func (s *Store) EnsureSeeded(ctx context.Context) error {
 	return tx.Commit()
 }
 
-func (s *Store) GetCompany(ctx context.Context) (Company, error) {
+func (r *Repository) GetCompany(ctx context.Context) (Company, error) {
 	var c Company
-	err := s.db.QueryRowContext(ctx, `SELECT id, name, timezone, status FROM companies LIMIT 1`).
+	err := r.db.QueryRowContext(ctx, `SELECT id, name, timezone, status FROM companies LIMIT 1`).
 		Scan(&c.ID, &c.Name, &c.Timezone, &c.Status)
+
 	if errors.Is(err, sql.ErrNoRows) {
-		return Company{}, sql.ErrNoRows
+		return Company{}, ErrNotFound
 	}
 
-	return c, err
-}
-
-func (s *Store) SetStatus(ctx context.Context, status string) (Company, error) {
-	now := time.Now().UTC().Format(time.RFC3339)
-	if _, err := s.db.ExecContext(ctx, `UPDATE companies SET status = ?, updated_at = ?`, status, now); err != nil {
-		return Company{}, err
-	}
-
-	return s.GetCompany(ctx)
-}
-
-func (s *Store) ListChannels(ctx context.Context) ([]Channel, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, company_id, key, topic, daily_target, enabled FROM channels ORDER BY key ASC`)
 	if err != nil {
-		return nil, err
+		return Company{}, fmt.Errorf("get company: %w", err)
+	}
+
+	return c, nil
+}
+
+func (r *Repository) UpdateStatus(ctx context.Context, id, status string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := r.db.ExecContext(
+		ctx,
+		`UPDATE companies SET status = ?, updated_at = ? WHERE id = ?`,
+		status, now, id,
+	)
+	if err != nil {
+		return fmt.Errorf("update company status: %w", err)
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected: %w", err)
+	}
+
+	if affected == 0 {
+		return ErrNotFound
+	}
+
+	return nil
+}
+
+func (r *Repository) ListChannels(ctx context.Context) ([]Channel, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT id, company_id, key, topic, daily_target, enabled FROM channels ORDER BY key ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list channels: %w", err)
 	}
 	defer rows.Close()
 
@@ -104,7 +110,7 @@ func (s *Store) ListChannels(ctx context.Context) ([]Channel, error) {
 		var ch Channel
 		var enabled int
 		if err := rows.Scan(&ch.ID, &ch.CompanyID, &ch.Key, &ch.Topic, &ch.DailyTarget, &enabled); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan channel: %w", err)
 		}
 		ch.Enabled = enabled == 1
 		out = append(out, ch)
@@ -130,7 +136,7 @@ func seedDepartments(ctx context.Context, tx *sql.Tx, compID string) error {
 			uuid.NewString(), compID, d.key, d.name,
 		)
 		if err != nil {
-			return err
+			return fmt.Errorf("seed department %s: %w", d.key, err)
 		}
 	}
 
@@ -153,7 +159,7 @@ func seedChannels(ctx context.Context, tx *sql.Tx, compID, now string) error {
 			uuid.NewString(), compID, ch.key, ch.topic, ch.locale, ch.sched, now, now,
 		)
 		if err != nil {
-			return err
+			return fmt.Errorf("seed channel %s: %w", ch.key, err)
 		}
 	}
 

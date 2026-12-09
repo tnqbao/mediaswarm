@@ -68,9 +68,9 @@ type ProviderHealth struct {
 }
 
 type AgentRequest struct {
-	Prompt     string
-	WorkDir    string
-	Timeout    time.Duration
+	Prompt  string
+	WorkDir string
+	Timeout time.Duration
 }
 
 type AgentResult struct {
@@ -128,9 +128,9 @@ type MediaProvider interface {
 }
 
 type ResearchRequest struct {
-	Query      string
-	FeedURLs   []string
-	MaxItems   int
+	Query    string
+	FeedURLs []string
+	MaxItems int
 }
 
 type SourceRecord struct {
@@ -160,21 +160,21 @@ type Capabilities struct {
 }
 
 type PublicationRequest struct {
-	Channel      Channel
-	AttemptID    string
-	Caption      string
-	MediaPath    string
-	IsReel       bool
+	Channel   Channel
+	AttemptID string
+	Caption   string
+	MediaPath string
+	IsReel    bool
 }
 
 type PublicationReceipt struct {
-	PageID       string
-	AttemptID    string
-	RemoteID     string
-	Status       string
-	Permalink    string
-	PublishedAt  time.Time
-	RawResponse  string
+	PageID      string
+	AttemptID   string
+	RemoteID    string
+	Status      string
+	Permalink   string
+	PublishedAt time.Time
+	RawResponse string
 }
 
 type InsightsRequest struct {

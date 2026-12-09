@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +16,8 @@ const (
 	StatusCompleted = "completed"
 	StatusFailed    = "failed"
 )
+
+var ErrNotOwned = errors.New("task is not owned by worker or lease expired")
 
 type Task struct {
 	ID         string  `json:"id"`
@@ -55,7 +58,7 @@ func (q *Queue) Enqueue(ctx context.Context, workflowID string, agentID *string,
 		t.ID, t.WorkflowID, t.AgentID, t.Type, t.Status, t.Priority, t.RunAfter, now, now,
 	)
 	if err != nil {
-		return Task{}, err
+		return Task{}, fmt.Errorf("enqueue task: %w", err)
 	}
 
 	return t, nil
@@ -68,7 +71,7 @@ func (q *Queue) Claim(ctx context.Context, owner string, leaseTTL time.Duration)
 
 	tx, err := q.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("begin claim tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -88,7 +91,7 @@ func (q *Queue) Claim(ctx context.Context, owner string, leaseTTL time.Duration)
 	}
 
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("select due task: %w", err)
 	}
 
 	res, err := tx.ExecContext(
@@ -97,16 +100,20 @@ func (q *Queue) Claim(ctx context.Context, owner string, leaseTTL time.Duration)
 		StatusRunning, owner, leaseUntil, nowStr, t.ID, StatusQueued,
 	)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("claim task: %w", err)
 	}
 
 	affected, err := res.RowsAffected()
-	if err != nil || affected == 0 {
+	if err != nil {
+		return nil, fmt.Errorf("claim rows affected: %w", err)
+	}
+
+	if affected == 0 {
 		return nil, nil
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("commit claim: %w", err)
 	}
 
 	t.Status = StatusRunning
@@ -116,14 +123,32 @@ func (q *Queue) Claim(ctx context.Context, owner string, leaseTTL time.Duration)
 	return &t, nil
 }
 
+func (q *Queue) Heartbeat(ctx context.Context, taskID, owner string, leaseTTL time.Duration) error {
+	now := time.Now().UTC()
+	res, err := q.db.ExecContext(
+		ctx,
+		`UPDATE tasks SET lease_until = ?, updated_at = ? WHERE id = ? AND status = ? AND lease_owner = ?`,
+		now.Add(leaseTTL).Format(time.RFC3339), now.Format(time.RFC3339), taskID, StatusRunning, owner,
+	)
+	if err != nil {
+		return fmt.Errorf("heartbeat task: %w", err)
+	}
+
+	return requireOwned(res)
+}
+
 func (q *Queue) Complete(ctx context.Context, taskID, owner string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := q.db.ExecContext(
+	res, err := q.db.ExecContext(
 		ctx,
-		`UPDATE tasks SET status = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND lease_owner = ?`,
-		StatusCompleted, now, taskID, owner,
+		`UPDATE tasks SET status = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND status = ? AND lease_owner = ?`,
+		StatusCompleted, now, taskID, StatusRunning, owner,
 	)
-	return err
+	if err != nil {
+		return fmt.Errorf("complete task: %w", err)
+	}
+
+	return requireOwned(res)
 }
 
 func (q *Queue) Fail(ctx context.Context, taskID, owner string, maxAttempts int, retryDelay time.Duration) error {
@@ -132,25 +157,43 @@ func (q *Queue) Fail(ctx context.Context, taskID, owner string, maxAttempts int,
 	nextRun := now.Add(retryDelay).Format(time.RFC3339)
 
 	var attempts int
-	if err := q.db.QueryRowContext(ctx, `SELECT attempts FROM tasks WHERE id = ?`, taskID).Scan(&attempts); err != nil {
-		return err
+	err := q.db.QueryRowContext(
+		ctx,
+		`SELECT attempts FROM tasks WHERE id = ? AND status = ? AND lease_owner = ?`,
+		taskID, StatusRunning, owner,
+	).Scan(&attempts)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotOwned
+	}
+
+	if err != nil {
+		return fmt.Errorf("load task attempts: %w", err)
 	}
 
 	if attempts >= maxAttempts {
-		_, err := q.db.ExecContext(
+		res, err := q.db.ExecContext(
 			ctx,
-			`UPDATE tasks SET status = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND lease_owner = ?`,
-			StatusFailed, nowStr, taskID, owner,
+			`UPDATE tasks SET status = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND status = ? AND lease_owner = ?`,
+			StatusFailed, nowStr, taskID, StatusRunning, owner,
 		)
-		return err
+		if err != nil {
+			return fmt.Errorf("mark task failed: %w", err)
+		}
+
+		return requireOwned(res)
 	}
 
-	_, err := q.db.ExecContext(
+	res, err := q.db.ExecContext(
 		ctx,
-		`UPDATE tasks SET status = ?, run_after = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND lease_owner = ?`,
-		StatusQueued, nextRun, nowStr, taskID, owner,
+		`UPDATE tasks SET status = ?, run_after = ?, lease_owner = NULL, lease_until = NULL, updated_at = ? WHERE id = ? AND status = ? AND lease_owner = ?`,
+		StatusQueued, nextRun, nowStr, taskID, StatusRunning, owner,
 	)
-	return err
+	if err != nil {
+		return fmt.Errorf("reschedule task: %w", err)
+	}
+
+	return requireOwned(res)
 }
 
 func (q *Queue) RecoverExpiredLeases(ctx context.Context) (int64, error) {
@@ -161,8 +204,21 @@ func (q *Queue) RecoverExpiredLeases(ctx context.Context) (int64, error) {
 		StatusQueued, now, StatusRunning, now,
 	)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("recover expired leases: %w", err)
 	}
 
 	return res.RowsAffected()
+}
+
+func requireOwned(res sql.Result) error {
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("rows affected: %w", err)
+	}
+
+	if affected == 0 {
+		return ErrNotOwned
+	}
+
+	return nil
 }
