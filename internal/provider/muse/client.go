@@ -28,6 +28,11 @@ type Driver interface {
 	Status(ctx context.Context, providerJobID string) (provider.GenerationJob, error)
 }
 
+// StagedArtifactReader is implemented by drivers that stage downloaded browser blob artifacts locally.
+type StagedArtifactReader interface {
+	OpenStaged(ctx context.Context, job provider.GenerationJob) (io.ReadCloser, string, error)
+}
+
 type Client struct {
 	driver         Driver
 	httpClient     *http.Client
@@ -91,6 +96,21 @@ func (c *Client) Status(ctx context.Context, providerJobID string) (provider.Gen
 }
 
 func (c *Client) Download(ctx context.Context, job provider.GenerationJob, dest string) (provider.Artifact, error) {
+	if strings.HasPrefix(job.MediaURL, stagedScheme) {
+		reader, ok := c.driver.(StagedArtifactReader)
+		if !ok {
+			return provider.Artifact{}, provider.NewError(providerName, provider.ErrInvalidInput, "driver does not support staged artifacts", nil)
+		}
+
+		rc, mime, err := reader.OpenStaged(ctx, job)
+		if err != nil {
+			return provider.Artifact{}, err
+		}
+		defer rc.Close()
+
+		return writeVerifiedArtifact(rc, mime, dest)
+	}
+
 	if err := c.validateDownloadURL(job.MediaURL); err != nil {
 		return provider.Artifact{}, err
 	}

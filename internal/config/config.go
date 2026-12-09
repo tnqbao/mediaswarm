@@ -25,6 +25,9 @@ type Config struct {
 	TelegramChatID   int64
 	AgyConcurrency   int
 	MuseConcurrency  int
+	MuseSiteURL      string
+	MuseCDPPort      int
+	MuseNoSandbox    bool
 	MaxStageAttempts int
 	MaxQCRevisions   int
 	LogLevel         string
@@ -49,6 +52,16 @@ func Load() (*Config, error) {
 	}
 
 	museConc, err := envInt("MEDIASWARM_MUSE_CONCURRENCY", 1)
+	if err != nil {
+		return nil, err
+	}
+
+	museCDPPort, err := envInt("MEDIASWARM_MUSE_CDP_PORT", 19210)
+	if err != nil {
+		return nil, err
+	}
+
+	museNoSandbox, err := envBool("MEDIASWARM_MUSE_NO_SANDBOX", false)
 	if err != nil {
 		return nil, err
 	}
@@ -80,6 +93,9 @@ func Load() (*Config, error) {
 		TelegramChatID:   tgChat,
 		AgyConcurrency:   agyConc,
 		MuseConcurrency:  museConc,
+		MuseSiteURL:      envString("MEDIASWARM_MUSE_SITE_URL", "https://muse.ai"),
+		MuseCDPPort:      museCDPPort,
+		MuseNoSandbox:    museNoSandbox,
 		MaxStageAttempts: maxAttempts,
 		MaxQCRevisions:   maxRevisions,
 		LogLevel:         strings.ToLower(envString("MEDIASWARM_LOG_LEVEL", "info")),
@@ -109,6 +125,14 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("provider concurrency must be at least 1")
 	}
 
+	if c.MuseCDPPort < 1024 || c.MuseCDPPort > 65535 {
+		return fmt.Errorf("MEDIASWARM_MUSE_CDP_PORT must be between 1024 and 65535")
+	}
+
+	if !strings.HasPrefix(c.MuseSiteURL, "https://") {
+		return fmt.Errorf("MEDIASWARM_MUSE_SITE_URL must start with https://")
+	}
+
 	if c.MaxStageAttempts < 1 || c.MaxQCRevisions < 1 {
 		return fmt.Errorf("retry and revision limits must be at least 1")
 	}
@@ -134,6 +158,20 @@ func envInt(key string, fallback int) (int, error) {
 	val, err := strconv.Atoi(raw)
 	if err != nil {
 		return 0, fmt.Errorf("invalid integer for %s: %w", key, err)
+	}
+
+	return val, nil
+}
+
+func envBool(key string, fallback bool) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+
+	val, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean for %s: %w", key, err)
 	}
 
 	return val, nil
