@@ -288,6 +288,8 @@ Live acceptance: owner-authorized sign-in on VPS, generate one image, one text-t
 
 ### 7.3 Douyin and news research
 
+> **Status Note (Owner Decision):** Automated Douyin research is **temporarily disabled** in Phase 1 (`internal/provider/douyin` returns `UNSUPPORTED`). Phase 1 research proceeds with International News (RSS) and operator-supplied references until an authorized Douyin source is enabled.
+
 Use authorized access and public/permissioned research sources through the provider adapter or Antigravity's supported tools. Capture source URL, title, publisher/creator, observation time, publication time when known, observed engagement counts and evidence. Missing/private metrics remain null. Do not bypass regional restrictions, CAPTCHA, login restrictions, anti-bot or rate limits. Do not scrape personal data or download/repost videos without appropriate rights. If permitted automated Douyin access is unavailable, surface an integration blocker and support operator-supplied links as a temporary workflow (not full automated acceptance).
 
 For military/economy/technology news, record event date separately from publication date; verify material claims against primary or multiple independent credible sources. Store citation-to-claim mappings and uncertainty. Research output proposes an original angle, not a fabricated trend. Deduplicate source URLs and similarity within/across channels. A source item is not automatically a publishable asset.
