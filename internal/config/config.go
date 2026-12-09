@@ -20,6 +20,7 @@ type Config struct {
 	FFmpegBin        string
 	FFprobeBin       string
 	MetaAPIVersion   string
+	TelegramBotToken string
 	TelegramMode     string
 	TelegramOwner    int64
 	TelegramChatID   int64
@@ -88,6 +89,7 @@ func Load() (*Config, error) {
 		FFmpegBin:        envString("MEDIASWARM_FFMPEG_BIN", "ffmpeg"),
 		FFprobeBin:       envString("MEDIASWARM_FFPROBE_BIN", "ffprobe"),
 		MetaAPIVersion:   envString("MEDIASWARM_META_API_VERSION", "v27.0"),
+		TelegramBotToken: envString("MEDIASWARM_TELEGRAM_BOT_TOKEN", ""),
 		TelegramMode:     strings.ToLower(envString("MEDIASWARM_TELEGRAM_MODE", "polling")),
 		TelegramOwner:    tgOwner,
 		TelegramChatID:   tgChat,

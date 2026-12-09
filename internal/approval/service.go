@@ -1,0 +1,292 @@
+package approval
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/tnqbao/mediaswarm/internal/company"
+	"github.com/tnqbao/mediaswarm/internal/provider/telegram"
+	"github.com/tnqbao/mediaswarm/internal/workflow"
+)
+
+const callbackTTL = 48 * time.Hour
+
+type Service struct {
+	repo      *Repository
+	workflows *workflow.Service
+	companies *company.Repository
+	tg        *telegram.Client
+	ownerID   int64
+	logger    *slog.Logger
+}
+
+func NewService(repo *Repository, workflows *workflow.Service, companies *company.Repository, tg *telegram.Client, ownerID int64, logger *slog.Logger) *Service {
+	if logger == nil {
+		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	}
+
+	return &Service{
+		repo:      repo,
+		workflows: workflows,
+		companies: companies,
+		tg:        tg,
+		ownerID:   ownerID,
+		logger:    logger,
+	}
+}
+
+func (s *Service) SendProposalApproval(ctx context.Context, wf workflow.Workflow, rev workflow.Revision, summary string) error {
+	rows, err := s.createGateButtons(ctx, wf.ID, "gate1", rev)
+	if err != nil {
+		return err
+	}
+
+	text := fmt.Sprintf("[Gate 1 — Proposal]\nWorkflow: %s\nRevision: #%d\n\n%s", wf.ID, rev.RevisionNo, strings.TrimSpace(summary))
+	return s.tg.SendMessage(ctx, text, rows)
+}
+
+func (s *Service) SendFinalPreview(ctx context.Context, wf workflow.Workflow, rev workflow.Revision, mediaPath string, isVideo bool, caption string) error {
+	rows, err := s.createGateButtons(ctx, wf.ID, "gate2", rev)
+	if err != nil {
+		return err
+	}
+
+	text := fmt.Sprintf("[Gate 2 — Final Preview]\nWorkflow: %s\nRevision: #%d\n\n%s", wf.ID, rev.RevisionNo, strings.TrimSpace(caption))
+	if strings.TrimSpace(mediaPath) == "" {
+		return s.tg.SendMessage(ctx, text, rows)
+	}
+
+	if isVideo {
+		return s.tg.SendVideo(ctx, mediaPath, text, rows)
+	}
+
+	return s.tg.SendPhoto(ctx, mediaPath, text, rows)
+}
+
+func (s *Service) ProcessUpdate(ctx context.Context, upd telegram.Update) error {
+	alreadyDone, err := s.repo.RecordUpdate(ctx, upd.UpdateID)
+	if err != nil {
+		return err
+	}
+
+	if alreadyDone {
+		return nil
+	}
+
+	if upd.CallbackQuery != nil {
+		return s.handleCallback(ctx, upd.CallbackQuery)
+	}
+
+	if upd.Message != nil {
+		return s.handleCommand(ctx, upd.Message)
+	}
+
+	return nil
+}
+
+func (s *Service) RunPoller(ctx context.Context) {
+	offset, err := s.repo.LastUpdateID(ctx)
+	if err != nil {
+		s.logger.Warn("load telegram update offset failed", "error", err)
+	}
+	if offset > 0 {
+		offset++
+	}
+
+	s.logger.Info("telegram long-polling started", "initial_offset", offset)
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		updates, err := s.tg.GetUpdates(ctx, offset, 25)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.logger.Warn("telegram getUpdates failed", "error", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			continue
+		}
+
+		for _, upd := range updates {
+			if upd.UpdateID >= offset {
+				offset = upd.UpdateID + 1
+			}
+			if err := s.ProcessUpdate(ctx, upd); err != nil {
+				s.logger.Warn("process telegram update failed", "update_id", upd.UpdateID, "error", err)
+			}
+		}
+	}
+}
+
+func (s *Service) createGateButtons(ctx context.Context, workflowID, gate string, rev workflow.Revision) ([][]telegram.InlineButton, error) {
+	actor := formatOwnerActor(s.ownerID)
+	expires := time.Now().UTC().Add(callbackTTL)
+
+	decisions := []struct {
+		key   string
+		label string
+	}{
+		{"approve", "Approve"},
+		{"revise", "Revise"},
+		{"reject", "Reject"},
+	}
+
+	row := make([]telegram.InlineButton, 0, len(decisions))
+	for _, d := range decisions {
+		opaqueID := "cb_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+		target := CallbackTarget{
+			WorkflowID: workflowID,
+			Gate:       gate,
+			RevisionID: rev.ID,
+			Digest:     rev.Digest,
+			Decision:   d.key,
+		}
+		if err := s.repo.SaveCallbackAction(ctx, opaqueID, target, actor, expires); err != nil {
+			return nil, err
+		}
+		row = append(row, telegram.InlineButton{Text: d.label, CallbackData: opaqueID})
+	}
+
+	return [][]telegram.InlineButton{row}, nil
+}
+
+func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery) error {
+	if err := s.tg.ValidateCallback(cb); err != nil {
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Unauthorized")
+		return nil
+	}
+
+	actor := formatOwnerActor(cb.From.ID)
+	target, err := s.repo.ConsumeCallbackAction(ctx, strings.TrimSpace(cb.Data), actor)
+	if errors.Is(err, ErrCallbackUnavailable) {
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Action expired or already processed")
+		return nil
+	}
+	if err != nil {
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Internal error")
+		return err
+	}
+
+	wf, err := s.workflows.RecordApproval(ctx, target.WorkflowID, workflow.ApprovalInput{
+		Gate:       target.Gate,
+		RevisionID: target.RevisionID,
+		Digest:     target.Digest,
+		Decision:   target.Decision,
+		OperatorID: actor,
+	})
+	if err != nil {
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Approval rejected: workflow state changed")
+		return nil
+	}
+
+	reply := fmt.Sprintf("Recorded %s (%s) -> %s", target.Decision, target.Gate, wf.State)
+	_ = s.tg.AnswerCallback(ctx, cb.ID, reply)
+	return s.tg.SendMessage(ctx, fmt.Sprintf("Workflow %s updated: %s", wf.ID, wf.State), nil)
+}
+
+func (s *Service) handleCommand(ctx context.Context, msg *telegram.Message) error {
+	if err := s.tg.ValidateMessage(msg); err != nil {
+		return nil
+	}
+
+	fields := strings.Fields(strings.TrimSpace(msg.Text))
+	if len(fields) == 0 {
+		return nil
+	}
+
+	cmd := strings.ToLower(strings.SplitN(fields[0], "@", 2)[0])
+	switch cmd {
+	case "/status":
+		return s.replyStatus(ctx)
+	case "/pending":
+		return s.replyPending(ctx)
+	case "/channels":
+		return s.replyChannels(ctx)
+	case "/pause":
+		return s.updateCompanyStatus(ctx, "paused")
+	case "/resume":
+		return s.updateCompanyStatus(ctx, "running")
+	case "/help", "/start":
+		return s.tg.SendMessage(ctx, "MediaSwarm commands:\n/status — company state\n/pending — workflows awaiting approval\n/channels — configured channels\n/pause — pause company\n/resume — resume company", nil)
+	default:
+		return nil
+	}
+}
+
+func (s *Service) replyStatus(ctx context.Context) error {
+	comp, err := s.companies.GetCompany(ctx)
+	if err != nil {
+		return s.tg.SendMessage(ctx, "Company status unavailable", nil)
+	}
+
+	return s.tg.SendMessage(ctx, fmt.Sprintf("Company: %s\nStatus: %s\nTimezone: %s", comp.Name, comp.Status, comp.Timezone), nil)
+}
+
+func (s *Service) replyPending(ctx context.Context) error {
+	wfs, err := s.workflows.ListWorkflows(ctx, 50)
+	if err != nil {
+		return s.tg.SendMessage(ctx, "Could not list pending workflows", nil)
+	}
+
+	var lines []string
+	for _, wf := range wfs {
+		if wf.State == workflow.StateIdeaReviewPending || wf.State == workflow.StateFinalReviewPending {
+			lines = append(lines, fmt.Sprintf("- %s [%s] (channel %s)", wf.ID, wf.State, wf.ChannelID))
+		}
+	}
+
+	if len(lines) == 0 {
+		return s.tg.SendMessage(ctx, "No workflows pending approval.", nil)
+	}
+
+	return s.tg.SendMessage(ctx, "Pending approvals:\n"+strings.Join(lines, "\n"), nil)
+}
+
+func (s *Service) replyChannels(ctx context.Context) error {
+	channels, err := s.companies.ListChannels(ctx)
+	if err != nil {
+		return s.tg.SendMessage(ctx, "Could not list channels", nil)
+	}
+
+	lines := make([]string, 0, len(channels))
+	for _, ch := range channels {
+		state := "disabled"
+		if ch.Enabled {
+			state = "enabled"
+		}
+		lines = append(lines, fmt.Sprintf("- %s (%s, target %d/day)", ch.Key, state, ch.DailyTarget))
+	}
+
+	return s.tg.SendMessage(ctx, "Channels:\n"+strings.Join(lines, "\n"), nil)
+}
+
+func (s *Service) updateCompanyStatus(ctx context.Context, status string) error {
+	comp, err := s.companies.GetCompany(ctx)
+	if err != nil {
+		return s.tg.SendMessage(ctx, "Company not initialized", nil)
+	}
+
+	if err := s.companies.UpdateStatus(ctx, comp.ID, status); err != nil {
+		return s.tg.SendMessage(ctx, "Failed to update company status", nil)
+	}
+
+	return s.tg.SendMessage(ctx, fmt.Sprintf("Company %s is now %s.", comp.Name, status), nil)
+}
+
+func formatOwnerActor(ownerID int64) string {
+	return "telegram:" + strconv.FormatInt(ownerID, 10)
+}
