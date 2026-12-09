@@ -164,18 +164,7 @@ func (s *Service) runDeterministicQC(ctx context.Context, revisionID string, bri
 
 func (s *Service) validateMediaContent(ctx context.Context, mediaType provider.MediaType, path string) error {
 	if mediaType == provider.MediaImage {
-		f, err := os.Open(path)
-		if err != nil {
-			return fmt.Errorf("open image artifact: %w", err)
-		}
-		defer f.Close()
-
-		cfg, _, err := image.DecodeConfig(f)
-		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-			return fmt.Errorf("artifact is not a valid decodable image")
-		}
-
-		return nil
+		return s.validateImageContent(ctx, path)
 	}
 
 	if s.processor == nil {
@@ -188,6 +177,29 @@ func (s *Service) validateMediaContent(ctx context.Context, mediaType provider.M
 	}
 
 	return nil
+}
+
+func (s *Service) validateImageContent(ctx context.Context, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open image artifact: %w", err)
+	}
+
+	cfg, _, decodeErr := image.DecodeConfig(f)
+	_ = f.Close()
+	if decodeErr == nil && cfg.Width > 0 && cfg.Height > 0 {
+		return nil
+	}
+
+	// Fallback to ffprobe for image formats outside Go stdlib (e.g., WebP returned by Muse).
+	if s.processor != nil {
+		info, probeErr := s.processor.Probe(ctx, path)
+		if probeErr == nil && info.Width > 0 && info.Height > 0 {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("artifact is not a valid decodable image")
 }
 
 func (s *Service) awaitCompletion(ctx context.Context, job provider.GenerationJob) (provider.GenerationJob, error) {
