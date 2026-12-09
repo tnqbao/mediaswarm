@@ -15,8 +15,10 @@ import (
 	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/config"
 	"github.com/tnqbao/mediaswarm/internal/database"
+	"github.com/tnqbao/mediaswarm/internal/provider/facebook"
 	"github.com/tnqbao/mediaswarm/internal/provider/muse"
 	"github.com/tnqbao/mediaswarm/internal/provider/telegram"
+	"github.com/tnqbao/mediaswarm/internal/publishing"
 	"github.com/tnqbao/mediaswarm/internal/server"
 	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
@@ -69,10 +71,22 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	wfRepo := workflow.NewRepository(db.SQL())
 	wfSvc := workflow.NewService(wfRepo)
 
+	masterKey, err := muse.LoadOrCreateMasterKey(cfg.MasterKeyFile, cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("master key: %w", err)
+	}
+
+	pubRepo, err := publishing.NewRepository(db.SQL(), masterKey)
+	if err != nil {
+		return fmt.Errorf("publishing repo: %w", err)
+	}
+	pubSvc := publishing.NewService(pubRepo, wfSvc, facebook.New(cfg.MetaAPIVersion))
+
 	compCtrl := company.NewController(compRepo)
 	wfCtrl := workflow.NewController(wfSvc)
+	pubCtrl := publishing.NewController(pubSvc)
 
-	museCtrl, museDriver, err := buildMuse(ctx, cfg, logger)
+	museCtrl, museDriver, err := buildMuse(ctx, cfg, masterKey, logger)
 	if err != nil {
 		return err
 	}
@@ -84,17 +98,12 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		go apprSvc.RunPoller(ctx)
 	}
 
-	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl)
+	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
 	return srv.Start(ctx)
 }
 
-func buildMuse(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*muse.Controller, *muse.BrowserDriver, error) {
-	key, err := muse.LoadOrCreateMasterKey(cfg.MasterKeyFile, cfg.DataDir)
-	if err != nil {
-		return nil, nil, fmt.Errorf("muse master key: %w", err)
-	}
-
+func buildMuse(ctx context.Context, cfg *config.Config, key []byte, logger *slog.Logger) (*muse.Controller, *muse.BrowserDriver, error) {
 	store, err := muse.NewEncryptedStore(filepath.Join(cfg.DataDir, "muse-sessions.enc"), key)
 	if err != nil {
 		return nil, nil, err
