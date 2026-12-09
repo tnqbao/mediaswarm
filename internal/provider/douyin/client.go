@@ -19,14 +19,9 @@ func New(authorizedEndpoint string) *Client {
 	return &Client{authorizedEndpoint: strings.TrimSpace(authorizedEndpoint)}
 }
 
-// Search enforces authorized access only; if no permitted automated source is configured,
-// it surfaces a clear AUTH_REQUIRED blocker rather than bypassing anti-bot or regional gates.
+// Search is temporarily disabled by owner decision for Phase 1.
 func (c *Client) Search(_ context.Context, _ provider.ResearchRequest) ([]provider.SourceRecord, error) {
-	if c.authorizedEndpoint == "" {
-		return nil, provider.NewError(providerName, provider.ErrAuthRequired, "authorized Douyin research source not configured; use operator-supplied links until configured", nil)
-	}
-
-	return nil, provider.NewError(providerName, provider.ErrUnsupported, "live Douyin adapter requires M1 authorized endpoint verification", nil)
+	return nil, provider.NewError(providerName, provider.ErrUnsupported, "Douyin research is temporarily disabled in Phase 1", nil)
 }
 
 // FromOperatorURL normalizes an operator-supplied Douyin URL into a tracked SourceRecord.
