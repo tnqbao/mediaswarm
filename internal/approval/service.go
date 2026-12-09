@@ -170,8 +170,14 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 		return nil
 	}
 
+	data := strings.TrimSpace(cb.Data)
+	if strings.HasPrefix(data, "cmd:") {
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "OK")
+		return s.dispatchCommand(ctx, "/"+strings.TrimPrefix(data, "cmd:"))
+	}
+
 	actor := formatOwnerActor(cb.From.ID)
-	target, err := s.repo.ConsumeCallbackAction(ctx, strings.TrimSpace(cb.Data), actor)
+	target, err := s.repo.ConsumeCallbackAction(ctx, data, actor)
 	if errors.Is(err, ErrCallbackUnavailable) {
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Action expired or already processed")
 		return nil
@@ -209,6 +215,10 @@ func (s *Service) handleCommand(ctx context.Context, msg *telegram.Message) erro
 	}
 
 	cmd := strings.ToLower(strings.SplitN(fields[0], "@", 2)[0])
+	return s.dispatchCommand(ctx, cmd)
+}
+
+func (s *Service) dispatchCommand(ctx context.Context, cmd string) error {
 	switch cmd {
 	case "/status":
 		return s.replyStatus(ctx)
@@ -221,9 +231,23 @@ func (s *Service) handleCommand(ctx context.Context, msg *telegram.Message) erro
 	case "/resume":
 		return s.updateCompanyStatus(ctx, "running")
 	case "/help", "/start":
-		return s.tg.SendMessage(ctx, "MediaSwarm commands:\n/status — company state\n/pending — workflows awaiting approval\n/channels — configured channels\n/pause — pause company\n/resume — resume company", nil)
+		return s.tg.SendMessage(ctx, "MediaSwarm Control Panel — chọn thao tác nhanh bên dưới:", mainMenuButtons())
 	default:
 		return nil
+	}
+}
+
+func mainMenuButtons() [][]telegram.InlineButton {
+	return [][]telegram.InlineButton{
+		{
+			{Text: "Status", CallbackData: "cmd:status"},
+			{Text: "Pending", CallbackData: "cmd:pending"},
+			{Text: "Channels", CallbackData: "cmd:channels"},
+		},
+		{
+			{Text: "Resume", CallbackData: "cmd:resume"},
+			{Text: "Pause", CallbackData: "cmd:pause"},
+		},
 	}
 }
 
@@ -233,7 +257,7 @@ func (s *Service) replyStatus(ctx context.Context) error {
 		return s.tg.SendMessage(ctx, "Company status unavailable", nil)
 	}
 
-	return s.tg.SendMessage(ctx, fmt.Sprintf("Company: %s\nStatus: %s\nTimezone: %s", comp.Name, comp.Status, comp.Timezone), nil)
+	return s.tg.SendMessage(ctx, fmt.Sprintf("Company: %s\nStatus: %s\nTimezone: %s", comp.Name, comp.Status, comp.Timezone), mainMenuButtons())
 }
 
 func (s *Service) replyPending(ctx context.Context) error {
