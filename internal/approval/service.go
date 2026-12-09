@@ -71,7 +71,7 @@ func (s *Service) SendFinalPreview(ctx context.Context, wf workflow.Workflow, re
 }
 
 func (s *Service) ProcessUpdate(ctx context.Context, upd telegram.Update) error {
-	alreadyDone, err := s.repo.RecordUpdate(ctx, upd.UpdateID)
+	alreadyDone, err := s.repo.BeginUpdate(ctx, upd.UpdateID)
 	if err != nil {
 		return err
 	}
@@ -81,14 +81,20 @@ func (s *Service) ProcessUpdate(ctx context.Context, upd telegram.Update) error 
 	}
 
 	if upd.CallbackQuery != nil {
-		return s.handleCallback(ctx, upd.CallbackQuery)
+		if err := s.handleCallback(ctx, upd.CallbackQuery); err != nil {
+			return err
+		}
+		return s.repo.MarkUpdateProcessed(ctx, upd.UpdateID)
 	}
 
 	if upd.Message != nil {
-		return s.handleCommand(ctx, upd.Message)
+		if err := s.handleCommand(ctx, upd.Message); err != nil {
+			return err
+		}
+		return s.repo.MarkUpdateProcessed(ctx, upd.UpdateID)
 	}
 
-	return nil
+	return s.repo.MarkUpdateProcessed(ctx, upd.UpdateID)
 }
 
 func (s *Service) RunPoller(ctx context.Context) {

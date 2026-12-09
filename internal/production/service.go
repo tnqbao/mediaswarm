@@ -36,21 +36,37 @@ type QualityReport struct {
 }
 
 type Service struct {
-	repo      *Repository
-	workflows *workflow.Service
-	media     provider.MediaProvider
-	processor *ffmpeg.Processor
-	dataDir   string
+	repo         *Repository
+	workflows    *workflow.Service
+	media        provider.MediaProvider
+	processor    *ffmpeg.Processor
+	dataDir      string
+	pollInterval time.Duration
+	pollTimeout  time.Duration
 }
 
 func NewService(repo *Repository, workflows *workflow.Service, media provider.MediaProvider, processor *ffmpeg.Processor, dataDir string) *Service {
 	return &Service{
-		repo:      repo,
-		workflows: workflows,
-		media:     media,
-		processor: processor,
-		dataDir:   dataDir,
+		repo:         repo,
+		workflows:    workflows,
+		media:        media,
+		processor:    processor,
+		dataDir:      dataDir,
+		pollInterval: 2 * time.Second,
+		pollTimeout:  10 * time.Minute,
 	}
+}
+
+func (s *Service) WithPolling(interval, timeout time.Duration) *Service {
+	if interval > 0 {
+		s.pollInterval = interval
+	}
+
+	if timeout > 0 {
+		s.pollTimeout = timeout
+	}
+
+	return s
 }
 
 func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief ContentBrief) (workflow.Revision, QualityReport, error) {
@@ -207,12 +223,22 @@ func (s *Service) awaitCompletion(ctx context.Context, job provider.GenerationJo
 		return job, nil
 	}
 
-	const maxPolls = 10
-	for i := 0; i < maxPolls; i++ {
+	interval := s.pollInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+
+	timeout := s.pollTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
 			return provider.GenerationJob{}, ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(interval):
 		}
 
 		updated, err := s.media.Status(ctx, job.ProviderJobID)
@@ -229,7 +255,7 @@ func (s *Service) awaitCompletion(ctx context.Context, job provider.GenerationJo
 		}
 	}
 
-	return provider.GenerationJob{}, fmt.Errorf("media generation job %s did not complete within poll budget", job.ProviderJobID)
+	return provider.GenerationJob{}, fmt.Errorf("media generation job %s did not complete within %s", job.ProviderJobID, timeout)
 }
 
 func safeArtifactPath(dataDir, workflowID, providerJobID string) (string, error) {

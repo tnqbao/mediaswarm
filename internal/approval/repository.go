@@ -27,29 +27,43 @@ func NewRepository(db *sql.DB) *Repository {
 	return &Repository{db: db}
 }
 
-// RecordUpdate inserts a Telegram update ID idempotently and returns true if it was already processed.
-func (r *Repository) RecordUpdate(ctx context.Context, updateID int64) (bool, error) {
+// BeginUpdate records a Telegram update as received and returns true only if it was already processed.
+func (r *Repository) BeginUpdate(ctx context.Context, updateID int64) (bool, error) {
+	var state string
+	err := r.db.QueryRowContext(ctx, `SELECT processing_state FROM telegram_updates WHERE update_id = ?`, updateID).Scan(&state)
+	if err == nil {
+		return state == "processed", nil
+	}
+
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("check telegram update %d: %w", updateID, err)
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := r.db.ExecContext(
+	_, err = r.db.ExecContext(
 		ctx,
-		`INSERT OR IGNORE INTO telegram_updates (update_id, received_at, processing_state) VALUES (?, ?, 'processed')`,
+		`INSERT OR IGNORE INTO telegram_updates (update_id, received_at, processing_state) VALUES (?, ?, 'received')`,
 		updateID, now,
 	)
 	if err != nil {
 		return false, fmt.Errorf("record telegram update %d: %w", updateID, err)
 	}
 
-	affected, err := res.RowsAffected()
+	return false, nil
+}
+
+func (r *Repository) MarkUpdateProcessed(ctx context.Context, updateID int64) error {
+	_, err := r.db.ExecContext(ctx, `UPDATE telegram_updates SET processing_state = 'processed' WHERE update_id = ?`, updateID)
 	if err != nil {
-		return false, fmt.Errorf("telegram update rows affected: %w", err)
+		return fmt.Errorf("mark telegram update %d processed: %w", updateID, err)
 	}
 
-	return affected == 0, nil
+	return nil
 }
 
 func (r *Repository) LastUpdateID(ctx context.Context) (int64, error) {
 	var last int64
-	if err := r.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(update_id), 0) FROM telegram_updates`).Scan(&last); err != nil {
+	if err := r.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(update_id), 0) FROM telegram_updates WHERE processing_state = 'processed'`).Scan(&last); err != nil {
 		return 0, fmt.Errorf("query last telegram update id: %w", err)
 	}
 
