@@ -20,7 +20,7 @@ func NewRepository(db *sql.DB) *Repository {
 	return &Repository{db: db}
 }
 
-func (r *Repository) EnsureSeeded(ctx context.Context) error {
+func (r *Repository) EnsureSeeded(ctx context.Context, channelKeys ...string) error {
 	var count int
 	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM companies`).Scan(&count); err != nil {
 		return fmt.Errorf("count companies: %w", err)
@@ -28,6 +28,10 @@ func (r *Repository) EnsureSeeded(ctx context.Context) error {
 
 	if count > 0 {
 		return nil
+	}
+
+	if len(channelKeys) == 0 {
+		channelKeys = []string{"main"}
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -52,7 +56,7 @@ func (r *Repository) EnsureSeeded(ctx context.Context) error {
 		return err
 	}
 
-	if err := seedChannels(ctx, tx, compID, now); err != nil {
+	if err := seedChannels(ctx, tx, compID, now, channelKeys); err != nil {
 		return err
 	}
 
@@ -143,23 +147,15 @@ func seedDepartments(ctx context.Context, tx *sql.Tx, compID string) error {
 	return nil
 }
 
-func seedChannels(ctx context.Context, tx *sql.Tx, compID, now string) error {
-	channels := []struct{ key, topic, locale, sched string }{
-		{"ai-model", "Fictional adult AI fashion/model imagery", `{"locales":["es-MX","en-US"]}`, `{"timezone":"America/Mexico_City"}`},
-		{"ai-film-mx", "Chinese AI short-film trends", `{"locales":["es-MX"]}`, `{"timezone":"America/Mexico_City"}`},
-		{"ai-film-en", "Chinese AI short-film trends", `{"locales":["en-US","en-GB"]}`, `{"timezone":"America/New_York"}`},
-		{"world-news", "Military and economy news summaries", `{"locales":["en-US","en-GB"]}`, `{"timezone":"Europe/London"}`},
-		{"tech-news", "Technology, software and AI news", `{"locales":["en-US","en-GB"]}`, `{"timezone":"America/New_York"}`},
-	}
-
-	for _, ch := range channels {
+func seedChannels(ctx context.Context, tx *sql.Tx, compID, now string, keys []string) error {
+	for _, key := range keys {
 		_, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO channels (id, company_id, key, topic, locale_config, schedule_config, daily_target, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`,
-			uuid.NewString(), compID, ch.key, ch.topic, ch.locale, ch.sched, now, now,
+			`INSERT INTO channels (id, company_id, key, topic, locale_config, schedule_config, daily_target, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, '{}', '{}', 1, 1, ?, ?)`,
+			uuid.NewString(), compID, key, "Editorial channel "+key, now, now,
 		)
 		if err != nil {
-			return fmt.Errorf("seed channel %s: %w", ch.key, err)
+			return fmt.Errorf("seed channel %s: %w", key, err)
 		}
 	}
 

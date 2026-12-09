@@ -62,7 +62,7 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	}
 
 	compRepo := company.NewRepository(db.SQL())
-	if err := compRepo.EnsureSeeded(ctx); err != nil {
+	if err := compRepo.EnsureSeeded(ctx, cfg.InitialChannels...); err != nil {
 		return fmt.Errorf("seed company: %w", err)
 	}
 

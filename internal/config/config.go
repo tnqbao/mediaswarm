@@ -24,6 +24,7 @@ type Config struct {
 	TelegramMode     string
 	TelegramOwner    int64
 	TelegramChatID   int64
+	InitialChannels  []string
 	AgyConcurrency   int
 	MuseConcurrency  int
 	MuseSiteURL      string
@@ -93,6 +94,7 @@ func Load() (*Config, error) {
 		TelegramMode:     strings.ToLower(envString("MEDIASWARM_TELEGRAM_MODE", "polling")),
 		TelegramOwner:    tgOwner,
 		TelegramChatID:   tgChat,
+		InitialChannels:  parseCSV(envString("MEDIASWARM_INITIAL_CHANNELS", "main")),
 		AgyConcurrency:   agyConc,
 		MuseConcurrency:  museConc,
 		MuseSiteURL:      envString("MEDIASWARM_MUSE_SITE_URL", "https://muse.ai"),
@@ -149,6 +151,17 @@ func envString(key, fallback string) string {
 	}
 
 	return val
+}
+
+func parseCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+
+	return out
 }
 
 func envInt(key string, fallback int) (int, error) {
