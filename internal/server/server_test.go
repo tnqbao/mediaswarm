@@ -76,3 +76,46 @@ func TestHealthAndAuthEndpoints(t *testing.T) {
 		t.Fatalf("expected 200 for authenticated request, got %d", authRec.Code)
 	}
 }
+
+type stubAdmin struct{}
+
+func (stubAdmin) RegisterAdminRoutes(admin *gin.RouterGroup) {
+	admin.POST("/accounts", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
+}
+
+func TestAdminRoutesRequireOwnerTokenAndAllowExtensionPreflight(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := New(":0", "secret-admin-token", stubChecker{}, logger)
+	srv.MountAdmin("secret-admin-token", stubAdmin{})
+
+	preflight := httptest.NewRequest(http.MethodOptions, "/admin/accounts", nil)
+	preflight.Header.Set("Origin", "chrome-extension://abcdef")
+	preRec := httptest.NewRecorder()
+	srv.Engine().ServeHTTP(preRec, preflight)
+	if preRec.Code != http.StatusNoContent || preRec.Header().Get("Access-Control-Allow-Origin") != "chrome-extension://abcdef" {
+		t.Fatalf("expected extension preflight 204 with CORS, got %d %v", preRec.Code, preRec.Header())
+	}
+
+	web := httptest.NewRequest(http.MethodOptions, "/admin/accounts", nil)
+	web.Header.Set("Origin", "https://evil.example")
+	webRec := httptest.NewRecorder()
+	srv.Engine().ServeHTTP(webRec, web)
+	if webRec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("CORS must not be granted to web origins")
+	}
+
+	unauth := httptest.NewRequest(http.MethodPost, "/admin/accounts", nil)
+	unRec := httptest.NewRecorder()
+	srv.Engine().ServeHTTP(unRec, unauth)
+	if unRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", unRec.Code)
+	}
+
+	authed := httptest.NewRequest(http.MethodPost, "/admin/accounts", nil)
+	authed.Header.Set("Authorization", "Bearer secret-admin-token")
+	okRec := httptest.NewRecorder()
+	srv.Engine().ServeHTTP(okRec, authed)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with token, got %d", okRec.Code)
+	}
+}
