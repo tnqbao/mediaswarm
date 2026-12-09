@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	providerName    = "antigravity"
-	maxOutputBytes  = 2 << 20 // 2 MB
-	defaultTimeout  = 2 * time.Minute
+	providerName   = "antigravity"
+	maxOutputBytes = 2 << 20 // 2 MB
+	defaultTimeout = 2 * time.Minute
 )
 
 type RunnerFunc func(ctx context.Context, bin string, args []string, workDir string) (stdout, stderr []byte, err error)

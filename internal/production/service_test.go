@@ -1,7 +1,11 @@
 package production
 
 import (
+	"bytes"
 	"context"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tnqbao/mediaswarm/internal/database"
+	"github.com/tnqbao/mediaswarm/internal/media/ffmpeg"
 	"github.com/tnqbao/mediaswarm/internal/provider"
 	"github.com/tnqbao/mediaswarm/internal/provider/muse"
 	"github.com/tnqbao/mediaswarm/internal/provider/news"
@@ -33,6 +38,18 @@ func (f fixtureMuseDriver) Status(_ context.Context, _ string) (provider.Generat
 	return provider.GenerationJob{ProviderJobID: "muse-job-1", Status: "completed", MediaURL: f.mediaURL}, nil
 }
 
+func validPNGBytes(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
 func TestResearchToProductionAndQCPipeline(t *testing.T) {
 	tmp := t.TempDir()
 	db, err := database.Open(filepath.Join(tmp, "e2e.db"))
@@ -54,17 +71,18 @@ func TestResearchToProductionAndQCPipeline(t *testing.T) {
 	}))
 	defer rssSrv.Close()
 
+	pngBytes := validPNGBytes(t)
 	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
-		_, _ = w.Write([]byte("png-artifact-bytes"))
+		_, _ = w.Write(pngBytes)
 	}))
 	defer mediaSrv.Close()
 
 	u, _ := url.Parse(mediaSrv.URL)
-	wfSvc := workflow.NewService(db.SQL())
-	resSvc := research.NewService(db.SQL(), wfSvc, news.New())
+	wfSvc := workflow.NewService(workflow.NewRepository(db.SQL()))
+	resSvc := research.NewService(research.NewRepository(db.SQL()), wfSvc, news.New())
 	museClient := muse.New(fixtureMuseDriver{mediaURL: mediaSrv.URL + "/img.png"}, []string{u.Hostname()})
-	prodSvc := NewService(db.SQL(), wfSvc, museClient, tmp)
+	prodSvc := NewService(NewRepository(db.SQL()), wfSvc, museClient, ffmpeg.New("ffmpeg", "ffprobe"), tmp)
 
 	wf, err := wfSvc.CreateWorkflow(ctx, "ch-1", nil)
 	if err != nil {
@@ -78,7 +96,6 @@ func TestResearchToProductionAndQCPipeline(t *testing.T) {
 		t.Fatalf("Research Run: %v", err)
 	}
 
-	// Gate 1 Approval
 	wf, err = wfSvc.RecordApproval(ctx, wf.ID, workflow.ApprovalInput{
 		Gate: "gate1", RevisionID: propRev.ID, Digest: propRev.Digest, Decision: "approve", OperatorID: "ceo-1",
 	})
@@ -86,7 +103,6 @@ func TestResearchToProductionAndQCPipeline(t *testing.T) {
 		t.Fatalf("Gate 1 approval failed: state=%s err=%v", wf.State, err)
 	}
 
-	// Production + QC
 	finalRev, qc, err := prodSvc.ProduceAndReview(ctx, wf.ID, ContentBrief{
 		ProposalRevisionID: propRev.ID,
 		Title:              "AI Update",
@@ -100,11 +116,37 @@ func TestResearchToProductionAndQCPipeline(t *testing.T) {
 		t.Fatalf("ProduceAndReview failed: qc=%+v err=%v", qc, err)
 	}
 
-	// Gate 2 Approval
 	wf, err = wfSvc.RecordApproval(ctx, wf.ID, workflow.ApprovalInput{
 		Gate: "gate2", RevisionID: finalRev.ID, Digest: finalRev.Digest, Decision: "approve", OperatorID: "ceo-1",
 	})
 	if err != nil || wf.State != workflow.StateFinalApproved {
 		t.Fatalf("Gate 2 approval failed: state=%s err=%v", wf.State, err)
+	}
+
+	// Negative test: arbitrary non-image bytes must fail QC and transition to BLOCKED
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("not-a-valid-png"))
+	}))
+	defer badSrv.Close()
+
+	bu, _ := url.Parse(badSrv.URL)
+	badMuse := muse.New(fixtureMuseDriver{mediaURL: badSrv.URL + "/bad.png"}, []string{bu.Hostname()})
+	badProd := NewService(NewRepository(db.SQL()), wfSvc, badMuse, ffmpeg.New("ffmpeg", "ffprobe"), tmp)
+
+	wf2, _ := wfSvc.CreateWorkflow(ctx, "ch-1", nil)
+	prop2, _ := resSvc.Run(ctx, wf2.ID, provider.ResearchRequest{FeedURLs: []string{rssSrv.URL}, MaxItems: 1}, research.Proposal{ChannelID: "ch-1"})
+	_, _ = wfSvc.RecordApproval(ctx, wf2.ID, workflow.ApprovalInput{Gate: "gate1", RevisionID: prop2.ID, Digest: prop2.Digest, Decision: "approve", OperatorID: "ceo-1"})
+
+	_, badQC, err := badProd.ProduceAndReview(ctx, wf2.ID, ContentBrief{
+		ProposalRevisionID: prop2.ID, Title: "Bad", Caption: "Bad", Locale: "en-US", MediaType: provider.MediaImage, Prompt: "test", SourceRefs: []string{"https://example.com/ai"},
+	})
+	if err != nil || badQC.Passed {
+		t.Fatalf("expected QC failure for arbitrary bytes, got passed=%v err=%v", badQC.Passed, err)
+	}
+
+	got2, _ := wfSvc.GetWorkflow(ctx, wf2.ID)
+	if got2.State != workflow.StateBlocked {
+		t.Fatalf("expected BLOCKED workflow state on invalid media, got %s", got2.State)
 	}
 }

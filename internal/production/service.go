@@ -2,27 +2,31 @@ package production
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tnqbao/mediaswarm/internal/media/ffmpeg"
 	"github.com/tnqbao/mediaswarm/internal/provider"
 	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
 
 type ContentBrief struct {
-	ProposalRevisionID string   `json:"proposal_revision_id"`
-	Title              string   `json:"title"`
-	Caption            string   `json:"caption"`
-	Locale             string   `json:"locale"`
+	ProposalRevisionID string             `json:"proposal_revision_id"`
+	Title              string             `json:"title"`
+	Caption            string             `json:"caption"`
+	Locale             string             `json:"locale"`
 	MediaType          provider.MediaType `json:"media_type"`
-	Prompt             string   `json:"prompt"`
-	SourceRefs         []string `json:"source_refs"`
-	Disclosures        string   `json:"disclosures"`
+	Prompt             string             `json:"prompt"`
+	SourceRefs         []string           `json:"source_refs"`
+	Disclosures        string             `json:"disclosures"`
 }
 
 type QualityReport struct {
@@ -32,14 +36,21 @@ type QualityReport struct {
 }
 
 type Service struct {
-	db        *sql.DB
+	repo      *Repository
 	workflows *workflow.Service
 	media     provider.MediaProvider
+	processor *ffmpeg.Processor
 	dataDir   string
 }
 
-func NewService(db *sql.DB, workflows *workflow.Service, media provider.MediaProvider, dataDir string) *Service {
-	return &Service{db: db, workflows: workflows, media: media, dataDir: dataDir}
+func NewService(repo *Repository, workflows *workflow.Service, media provider.MediaProvider, processor *ffmpeg.Processor, dataDir string) *Service {
+	return &Service{
+		repo:      repo,
+		workflows: workflows,
+		media:     media,
+		processor: processor,
+		dataDir:   dataDir,
+	}
 }
 
 func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief ContentBrief) (workflow.Revision, QualityReport, error) {
@@ -74,7 +85,16 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 		return workflow.Revision{}, QualityReport{}, err
 	}
 
-	dest := filepath.Join(s.dataDir, "artifacts", wf.ID, job.ProviderJobID+".bin")
+	job, err = s.awaitCompletion(ctx, job)
+	if err != nil {
+		return workflow.Revision{}, QualityReport{}, err
+	}
+
+	dest, err := safeArtifactPath(s.dataDir, wf.ID, job.ProviderJobID)
+	if err != nil {
+		return workflow.Revision{}, QualityReport{}, err
+	}
+
 	artifact, err := s.media.Download(ctx, job, dest)
 	if err != nil {
 		return workflow.Revision{}, QualityReport{}, err
@@ -82,15 +102,15 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 
 	payload, err := json.Marshal(brief)
 	if err != nil {
-		return workflow.Revision{}, QualityReport{}, err
+		return workflow.Revision{}, QualityReport{}, fmt.Errorf("marshal brief: %w", err)
 	}
 
-	rev, err := s.workflows.CreateRevision(ctx, wf.ID, "final", &brief.ProposalRevisionID, 2, string(payload))
+	rev, err := s.workflows.CreateRevision(ctx, wf.ID, "final", &brief.ProposalRevisionID, string(payload))
 	if err != nil {
 		return workflow.Revision{}, QualityReport{}, err
 	}
 
-	if err := s.persistArtifact(ctx, rev.ID, artifact); err != nil {
+	if err := s.repo.PersistArtifact(ctx, rev.ID, artifact); err != nil {
 		return workflow.Revision{}, QualityReport{}, err
 	}
 
@@ -99,7 +119,7 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 		return workflow.Revision{}, QualityReport{}, err
 	}
 
-	report := runDeterministicQC(rev.ID, brief, artifact)
+	report := s.runDeterministicQC(ctx, rev.ID, brief, artifact)
 	nextState := workflow.StateFinalReviewPending
 	if !report.Passed {
 		nextState = workflow.StateBlocked
@@ -112,16 +132,7 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 	return rev, report, nil
 }
 
-func (s *Service) persistArtifact(ctx context.Context, revisionID string, a provider.Artifact) error {
-	_, err := s.db.ExecContext(
-		ctx,
-		`INSERT INTO artifacts (id, revision_id, storage_key, sha256, mime, size, metadata_json, provenance, created_at) VALUES (?, ?, ?, ?, ?, ?, '{}', 'muse', ?)`,
-		uuid.NewString(), revisionID, a.Path, a.SHA256, a.MIME, a.SizeBytes, time.Now().UTC().Format(time.RFC3339),
-	)
-	return err
-}
-
-func runDeterministicQC(revisionID string, brief ContentBrief, artifact provider.Artifact) QualityReport {
+func (s *Service) runDeterministicQC(ctx context.Context, revisionID string, brief ContentBrief, artifact provider.Artifact) QualityReport {
 	var issues []string
 
 	if strings.TrimSpace(brief.Caption) == "" {
@@ -140,9 +151,80 @@ func runDeterministicQC(revisionID string, brief ContentBrief, artifact provider
 		issues = append(issues, "valid media artifact with SHA-256 is required")
 	}
 
+	if err := s.validateMediaContent(ctx, brief.MediaType, artifact.Path); err != nil {
+		issues = append(issues, err.Error())
+	}
+
 	return QualityReport{
 		RevisionID: revisionID,
 		Passed:     len(issues) == 0,
 		Issues:     issues,
 	}
+}
+
+func (s *Service) validateMediaContent(ctx context.Context, mediaType provider.MediaType, path string) error {
+	if mediaType == provider.MediaImage {
+		f, err := os.Open(path)
+		if err != nil {
+			return fmt.Errorf("open image artifact: %w", err)
+		}
+		defer f.Close()
+
+		cfg, _, err := image.DecodeConfig(f)
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+			return fmt.Errorf("artifact is not a valid decodable image")
+		}
+
+		return nil
+	}
+
+	if s.processor == nil {
+		return fmt.Errorf("ffprobe processor is required for video QC")
+	}
+
+	info, err := s.processor.Probe(ctx, path)
+	if err != nil || info.Width <= 0 || info.Height <= 0 || info.VideoCodec == "" {
+		return fmt.Errorf("artifact is not a valid decodable video")
+	}
+
+	return nil
+}
+
+func (s *Service) awaitCompletion(ctx context.Context, job provider.GenerationJob) (provider.GenerationJob, error) {
+	if job.Status == "completed" {
+		return job, nil
+	}
+
+	const maxPolls = 10
+	for i := 0; i < maxPolls; i++ {
+		select {
+		case <-ctx.Done():
+			return provider.GenerationJob{}, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+
+		updated, err := s.media.Status(ctx, job.ProviderJobID)
+		if err != nil {
+			return provider.GenerationJob{}, err
+		}
+
+		if updated.Status == "completed" {
+			return updated, nil
+		}
+
+		if updated.Status == "failed" || updated.Status == "cancelled" {
+			return provider.GenerationJob{}, fmt.Errorf("media generation %s: %s", updated.Status, updated.Error)
+		}
+	}
+
+	return provider.GenerationJob{}, fmt.Errorf("media generation job %s did not complete within poll budget", job.ProviderJobID)
+}
+
+func safeArtifactPath(dataDir, workflowID, providerJobID string) (string, error) {
+	if providerJobID == "" || strings.ContainsAny(providerJobID, "/\\") || strings.Contains(providerJobID, "..") {
+		return "", fmt.Errorf("unsafe provider job ID %q", providerJobID)
+	}
+
+	dest := filepath.Join(dataDir, "artifacts", workflowID, providerJobID+".bin")
+	return ffmpeg.SafePath(dataDir, dest)
 }

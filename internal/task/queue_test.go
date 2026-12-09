@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -44,6 +45,11 @@ func TestQueueClaimCompleteAndLeaseRecovery(t *testing.T) {
 		t.Fatalf("Claim failed: %v", err)
 	}
 
+	// Wrong owner cannot complete or heartbeat
+	if err := q.Complete(ctx, claimed.ID, "wrong-worker"); !errors.Is(err, ErrNotOwned) {
+		t.Fatalf("expected ErrNotOwned for wrong owner, got %v", err)
+	}
+
 	// Second claim while running must return nil
 	second, err := q.Claim(ctx, "worker-2", time.Minute)
 	if err != nil || second != nil {
@@ -59,6 +65,10 @@ func TestQueueClaimCompleteAndLeaseRecovery(t *testing.T) {
 	reclaimed, err := q.Claim(ctx, "worker-2", time.Minute)
 	if err != nil || reclaimed == nil || reclaimed.Attempts != 2 {
 		t.Fatalf("expected reclaimed task with attempts=2, got %+v err=%v", reclaimed, err)
+	}
+
+	if err := q.Heartbeat(ctx, reclaimed.ID, "worker-2", time.Minute); err != nil {
+		t.Fatalf("Heartbeat failed: %v", err)
 	}
 
 	if err := q.Complete(ctx, reclaimed.ID, "worker-2"); err != nil {

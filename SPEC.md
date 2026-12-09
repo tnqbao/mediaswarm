@@ -608,7 +608,7 @@ mediaswarm/
 └── LICENSE
 ```
 
-The tree is a target, not a mandate to create empty packages. Prefer domain-focused Go packages, explicit constructor injection and a single composition root. Keep external clients behind narrow interfaces. Use typed errors, contexts, bounded I/O, testable clocks and dependency injection for network/CLI tests. Avoid global mutable state, placeholder endpoints, duplicated approval logic and premature generic frameworks. Document significant decisions and deviations in `docs/decisions`.
+The tree is a target, not a mandate to create empty packages. Organize `internal/` as a domain-first Modular Monolith using pragmatic layering (introduce controllers, services, repositories, or interfaces only when they provide meaningful separation; avoid pass-through layers and premature abstractions). Use explicit constructor injection from `internal/app`, keep SQL in repositories, keep HTTP/Gin in controllers, and isolate external protocols in `internal/provider/*`. See `RULE_MUST_FOLLOW.md` for full engineering and Git workflow standards.
 
 ### 15.1 Git and delivery workflow
 

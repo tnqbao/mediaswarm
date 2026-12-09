@@ -17,13 +17,13 @@ import (
 )
 
 type DoctorReport struct {
-	DataDir     string `json:"data_dir"`
-	DBPath      string `json:"db_path"`
-	DBStatus    string `json:"db_status"`
-	AgyBinary   string `json:"agy_binary"`
-	FFmpegBin   string `json:"ffmpeg_binary"`
-	FFprobeBin  string `json:"ffprobe_binary"`
-	ChromeBin   string `json:"chrome_binary,omitempty"`
+	DataDir    string `json:"data_dir"`
+	DBPath     string `json:"db_path"`
+	DBStatus   string `json:"db_status"`
+	AgyBinary  string `json:"agy_binary"`
+	FFmpegBin  string `json:"ffmpeg_binary"`
+	FFprobeBin string `json:"ffprobe_binary"`
+	ChromeBin  string `json:"chrome_binary,omitempty"`
 }
 
 func NewLogger(level string) *slog.Logger {
@@ -56,13 +56,18 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		return fmt.Errorf("migrate up: %w", err)
 	}
 
-	compStore := company.NewStore(db.SQL())
-	if err := compStore.EnsureSeeded(ctx); err != nil {
+	compRepo := company.NewRepository(db.SQL())
+	if err := compRepo.EnsureSeeded(ctx); err != nil {
 		return fmt.Errorf("seed company: %w", err)
 	}
 
-	wfService := workflow.NewService(db.SQL())
-	srv := server.New(cfg.HTTPAddr, db, compStore, wfService, logger)
+	wfRepo := workflow.NewRepository(db.SQL())
+	wfSvc := workflow.NewService(wfRepo)
+
+	compCtrl := company.NewController(compRepo)
+	wfCtrl := workflow.NewController(wfSvc)
+
+	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl)
 	return srv.Start(ctx)
 }
 
