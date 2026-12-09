@@ -11,10 +11,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tnqbao/mediaswarm/internal/approval"
 	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/config"
 	"github.com/tnqbao/mediaswarm/internal/database"
 	"github.com/tnqbao/mediaswarm/internal/provider/muse"
+	"github.com/tnqbao/mediaswarm/internal/provider/telegram"
 	"github.com/tnqbao/mediaswarm/internal/server"
 	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
@@ -75,6 +77,12 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		return err
 	}
 	defer museDriver.Shutdown()
+
+	if cfg.TelegramBotToken != "" && cfg.TelegramMode == "polling" && cfg.TelegramOwner != 0 {
+		tgClient := telegram.New(cfg.TelegramBotToken, cfg.TelegramOwner, cfg.TelegramChatID)
+		apprSvc := approval.NewService(approval.NewRepository(db.SQL()), wfSvc, compRepo, tgClient, cfg.TelegramOwner, logger)
+		go apprSvc.RunPoller(ctx)
+	}
 
 	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
