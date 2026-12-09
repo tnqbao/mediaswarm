@@ -73,10 +73,22 @@ type AgentRequest struct {
 	Timeout time.Duration
 }
 
+type AgentUsage struct {
+	InputTokens     int `json:"input_tokens"`
+	OutputTokens    int `json:"output_tokens"`
+	ThinkingTokens  int `json:"thinking_tokens"`
+	CacheReadTokens int `json:"cache_read_tokens"`
+	TotalTokens     int `json:"total_tokens"`
+}
+
 type AgentResult struct {
-	RawJSON  []byte
-	Text     string
-	Duration time.Duration
+	ConversationID string
+	Status         string
+	NumTurns       int
+	Usage          *AgentUsage
+	RawJSON        []byte
+	Text           string
+	Duration       time.Duration
 }
 
 type IntelligenceProvider interface {
@@ -193,5 +205,6 @@ type InsightsSnapshot struct {
 type PublishingProvider interface {
 	VerifyConnection(ctx context.Context, channel Channel) (Capabilities, error)
 	Publish(ctx context.Context, req PublicationRequest) (PublicationReceipt, error)
+	Reconcile(ctx context.Context, channel Channel, remoteID string) (PublicationReceipt, error)
 	Insights(ctx context.Context, req InsightsRequest) (InsightsSnapshot, error)
 }

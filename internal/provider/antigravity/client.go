@@ -26,6 +26,19 @@ type Client struct {
 	runner  RunnerFunc
 }
 
+type agyEnvelope struct {
+	ConversationID  string               `json:"conversation_id"`
+	Status          string               `json:"status"`
+	Response        string               `json:"response"`
+	DurationSeconds float64              `json:"duration_seconds"`
+	NumTurns        int                  `json:"num_turns"`
+	Usage           *provider.AgentUsage `json:"usage"`
+	Error           string               `json:"error"`
+	Result          string               `json:"result"`
+	Content         string               `json:"content"`
+	Text            string               `json:"text"`
+}
+
 func New(bin string, timeout time.Duration) *Client {
 	if bin == "" {
 		bin = "agy"
@@ -60,8 +73,9 @@ func (c *Client) Health(ctx context.Context) (provider.ProviderHealth, error) {
 		return health, nil
 	}
 
-	health.Readiness = provider.ReadinessAuthRequired
-	health.Message = "binary installed; run live smoke test to verify Google AI Pro session"
+	health.Capabilities["headless_exec"] = true
+	health.Readiness = provider.ReadinessReady
+	health.Message = "agy binary available in PATH; headless execution requires active Google AI Pro session"
 	return health, nil
 }
 
@@ -92,15 +106,86 @@ func (c *Client) Execute(ctx context.Context, req provider.AgentRequest) (provid
 	if strings.Contains(strings.ToLower(string(trimmed)), "authentication required") {
 		return provider.AgentResult{}, provider.NewError(providerName, provider.ErrAuthRequired, "agy authentication required", nil)
 	}
+
 	if !json.Valid(trimmed) {
 		return provider.AgentResult{}, provider.NewError(providerName, provider.ErrUpstreamChanged, "agy returned non-JSON output", nil)
 	}
 
+	return parseEnvelope(trimmed, duration)
+}
+
+func parseEnvelope(raw []byte, measuredDuration time.Duration) (provider.AgentResult, error) {
+	var env agyEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return provider.AgentResult{
+			RawJSON:  raw,
+			Text:     string(raw),
+			Duration: measuredDuration,
+		}, nil
+	}
+
+	if env.Status != "" && !strings.EqualFold(env.Status, "SUCCESS") {
+		msg := firstNonEmpty(env.Error, env.Response, "agy returned non-success status: "+env.Status)
+		return provider.AgentResult{}, classifyTextFailure(msg)
+	}
+
+	text := firstNonEmpty(env.Response, env.Result, env.Content, env.Text)
+	if text == "" {
+		text = string(raw)
+	}
+
+	duration := measuredDuration
+	if env.DurationSeconds > 0 {
+		duration = time.Duration(env.DurationSeconds * float64(time.Second))
+	}
+
 	return provider.AgentResult{
-		RawJSON:  trimmed,
-		Text:     extractText(trimmed),
-		Duration: duration,
+		ConversationID: env.ConversationID,
+		Status:         env.Status,
+		NumTurns:       env.NumTurns,
+		Usage:          env.Usage,
+		RawJSON:        raw,
+		Text:           stripCodeFences(text),
+		Duration:       duration,
 	}, nil
+}
+
+func classifyTextFailure(msg string) error {
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "authentication required") || strings.Contains(lower, "login") || strings.Contains(lower, "unauthorized") {
+		return provider.NewError(providerName, provider.ErrAuthRequired, msg, nil)
+	}
+
+	if strings.Contains(lower, "quota") || strings.Contains(lower, "limit") {
+		return provider.NewError(providerName, provider.ErrQuotaExhausted, msg, nil)
+	}
+
+	return provider.NewError(providerName, provider.ErrTemporary, msg, nil)
+}
+
+func stripCodeFences(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if !strings.HasPrefix(trimmed, "```") || !strings.HasSuffix(trimmed, "```") {
+		return trimmed
+	}
+
+	newlineIdx := strings.IndexByte(trimmed, '\n')
+	if newlineIdx == -1 {
+		return trimmed
+	}
+
+	inner := trimmed[newlineIdx+1 : len(trimmed)-3]
+	return strings.TrimSpace(inner)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+
+	return ""
 }
 
 func defaultRunner(ctx context.Context, bin string, args []string, workDir string) ([]byte, []byte, error) {
@@ -134,32 +219,6 @@ func classifyError(ctx context.Context, err error, stdout, stderr []byte) error 
 	}
 
 	return provider.NewError(providerName, provider.ErrTemporary, "agy execution failed", err)
-}
-
-func extractText(raw []byte) string {
-	var envelope struct {
-		Result  string `json:"result"`
-		Content string `json:"content"`
-		Text    string `json:"text"`
-	}
-
-	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return string(raw)
-	}
-
-	if envelope.Result != "" {
-		return envelope.Result
-	}
-
-	if envelope.Content != "" {
-		return envelope.Content
-	}
-
-	if envelope.Text != "" {
-		return envelope.Text
-	}
-
-	return string(raw)
 }
 
 type limitedBuffer struct {

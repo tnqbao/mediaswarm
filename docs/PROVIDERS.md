@@ -1,25 +1,21 @@
 # MediaSwarm M1 — Provider Integration & Live Verification Status
 
-> **Security Note:** Never commit tokens, chat IDs, Page IDs, or private credentials to this file or anywhere in the repository.
+> **Security Note:** Never commit tokens, chat IDs, Page IDs, Page names, or private credentials to this file or anywhere in the repository.
 
 ## Current Provider Status (2026-12-09)
 
 | Provider | Package | Implementation Status | Verification Status | Notes |
 |---|---|---|---|---|
 | **Telegram Bot API** | `internal/provider/telegram` | Functional + Unit-tested | **Live Verified** | `getMe`, `sendMessage` (inline keyboard), `getUpdates` callback reception, and offset acknowledgement verified live against owner private chat. |
-| **Facebook Graph API** | `internal/provider/facebook` | Functional (Photo + Capability Probe, `v27.0`) | **Live Connection Verified** (Publish pending owner approval) | Token permissions (`pages_show_list`, `pages_read_engagement`, `pages_manage_posts`, `read_insights`) and Page node (`?fields=id,name` on `v27.0`) verified live. Reels upload & live test-post publish remain pending explicit owner approval. |
-| **Google Antigravity (`agy`)** | `internal/provider/antigravity` | Functional + Unit-tested | **Installed (`v1.5.27`), Live Auth Pending** | Official `agy` CLI installed on VPS; headless invocation verified to prompt Remote SSH OAuth (`Authentication required`). Requires owner interactive `agy` login. |
-| **FFmpeg / ffprobe** | `internal/media/ffmpeg` | Functional + Unit-tested | **Installed on VPS** | System `ffmpeg` and `ffprobe` installed for real media probing and 9:16 Reel assembly. |
-| **Muse Native Go Gateway** | `internal/provider/muse` | Contract + Safe Download + Unit-tested | **Blocked / Pending Upstream Driver** | Upstream `www222fff/muse2api` pinned at `e316a463756422d078cd30e493306ed86247e3a9` in `THIRD_PARTY_NOTICES.md`. Concrete production driver awaits owner confirmation of Muse service URL & login session. |
+| **Google Antigravity (`agy`)** | `internal/provider/antigravity` | Functional + Unit-tested (`v1.5.27` JSON envelope) | **Live Verified** | Official `agy` (`v1.5.27`) authenticated on VPS with owner Google AI Pro session. Headless `agy -p ... --output-format json` verified live; parser handles `conversation_id`, `status`, markdown-fenced `response`, and `usage` token counters. |
+| **Facebook Graph API** | `internal/provider/facebook` | Functional + Unit-tested (`v27.0` Photo, 3-step Reels, Reconcile, Insights) | **Live Verified** | Live verified on `v27.0` against owner-designated test Page: Page node probe (`?fields=id,name`), Photo upload (`/photos`), 3-step Reels upload (`/video_reels` `start` → `rupload` binary → `finish` + status reconciliation to `published`), and Insights (`post_media_view`). |
+| **FFmpeg / ffprobe** | `internal/media/ffmpeg` | Functional + Unit-tested | **Live Verified** | System `ffmpeg` and `ffprobe` installed on VPS and verified generating compliant 1080x1920 H.264/AAC MP4 Reels accepted by Facebook Graph API `v27.0`. |
 | **International News (RSS)** | `internal/provider/news` | Functional + Unit-tested | **Ready** | Standard RSS/Atom citation extraction and URL deduplication ready. |
-| **Douyin Research** | `internal/provider/douyin` | Fails closed (`AUTH_REQUIRED`) + Operator URL helper | **Blocked** | No authorized automated Douyin source configured; operator-supplied URLs supported as compliant interim input. |
+| **Muse Native Go Gateway** | `internal/provider/muse` | Async Job Lifecycle + Safe Download + Unit-tested | **Blocked / Pending Upstream Driver** | Upstream `www222fff/muse2api` pinned at `e316a463756422d078cd30e493306ed86247e3a9` in `THIRD_PARTY_NOTICES.md`. Concrete production driver and live media generation await owner confirmation of Muse service URL & authorized session. |
+| **Douyin Research** | `internal/provider/douyin` | Fails closed (`AUTH_REQUIRED`) + Operator URL helper | **Blocked** | No authorized automated Douyin research source configured; operator-supplied URLs supported as compliant interim input. |
 
-## Remaining Owner Actions to Complete M1 Acceptance
+## Remaining Owner Inputs to Complete M1 Acceptance
 
-1. **Antigravity CLI Login:** SSH into the VPS and run `agy` once to complete the Remote SSH OAuth code exchange with the Google AI Pro account, then run:
-   ```sh
-   agy -p 'Return a JSON object with a status field equal to ok.' --output-format json
-   ```
-2. **Muse Service Confirmation:** Confirm the target Muse service URL and authorized login method so the native Go driver can be completed and live-tested for text-to-image, text-to-video, and image-to-video.
-3. **Facebook Live Publish Test:** Select the designated test Page and explicitly authorize one test photo + one test Reel publish.
-4. **Credential Rotation:** Rotate any previously exposed Telegram or Meta tokens before production rollout and store new values strictly in unversioned `.env` / secret files.
+1. **Muse Service & Session Confirmation:** Confirm the target Muse service URL and authorized login/session details so the concrete Go driver ported from `www222fff/muse2api` can be wired and live-verified for text-to-image, text-to-video, and image-to-video.
+2. **Douyin Research Source (Optional / Interim Operator URLs):** Provide an authorized Douyin research feed/source if automated Douyin trend polling is required in Phase 1; otherwise Douyin remains gated behind operator-supplied reference URLs.
+3. **Credential Rotation:** Rotate any previously exposed Telegram or Meta tokens before production rollout and keep live secrets strictly in unversioned environment files.
