@@ -1,0 +1,111 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"os/signal"
+	"syscall"
+
+	"github.com/tnqbao/mediaswarm/internal/config"
+	"github.com/tnqbao/mediaswarm/internal/database"
+	"github.com/tnqbao/mediaswarm/internal/server"
+)
+
+type DoctorReport struct {
+	DataDir     string `json:"data_dir"`
+	DBPath      string `json:"db_path"`
+	DBStatus    string `json:"db_status"`
+	AgyBinary   string `json:"agy_binary"`
+	FFmpegBin   string `json:"ffmpeg_binary"`
+	FFprobeBin  string `json:"ffprobe_binary"`
+	ChromeBin   string `json:"chrome_binary,omitempty"`
+}
+
+func NewLogger(level string) *slog.Logger {
+	var slogLevel slog.Level
+	switch level {
+	case "debug":
+		slogLevel = slog.LevelDebug
+	case "warn":
+		slogLevel = slog.LevelWarn
+	case "error":
+		slogLevel = slog.LevelError
+	default:
+		slogLevel = slog.LevelInfo
+	}
+
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slogLevel}))
+}
+
+func Serve(cfg *config.Config, logger *slog.Logger) error {
+	db, err := database.Open(cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if _, err := db.MigrateUp(ctx); err != nil {
+		return fmt.Errorf("migrate up: %w", err)
+	}
+
+	srv := server.New(cfg.HTTPAddr, db, logger)
+	return srv.Start(ctx)
+}
+
+func MigrateUp(cfg *config.Config, logger *slog.Logger) error {
+	db, err := database.Open(cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+
+	applied, err := db.MigrateUp(context.Background())
+	if err != nil {
+		return err
+	}
+
+	logger.Info("migrations completed", "applied", applied)
+	return nil
+}
+
+func Doctor(cfg *config.Config) DoctorReport {
+	dbStatus := "ok"
+	db, err := database.Open(cfg.DBPath)
+	if err != nil {
+		dbStatus = err.Error()
+	} else {
+		if pingErr := db.Ping(context.Background()); pingErr != nil {
+			dbStatus = pingErr.Error()
+		}
+		_ = db.Close()
+	}
+
+	return DoctorReport{
+		DataDir:    cfg.DataDir,
+		DBPath:     cfg.DBPath,
+		DBStatus:   dbStatus,
+		AgyBinary:  binaryStatus(cfg.AgyBin),
+		FFmpegBin:  binaryStatus(cfg.FFmpegBin),
+		FFprobeBin: binaryStatus(cfg.FFprobeBin),
+		ChromeBin:  binaryStatus(cfg.ChromeBin),
+	}
+}
+
+func binaryStatus(name string) string {
+	if name == "" {
+		return "not_configured"
+	}
+
+	resolved, err := exec.LookPath(name)
+	if err != nil {
+		return "missing"
+	}
+
+	return resolved
+}
