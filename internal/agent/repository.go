@@ -281,9 +281,9 @@ func (r *Repository) RecordExecution(ctx context.Context, exec Execution) error 
 
 	_, err := r.db.ExecContext(
 		ctx,
-		`INSERT INTO agent_executions (id, task_id, workflow_id, agent_id, role, provider, model, effort, prompt_version, status, duration_ms, error_class, started_at, completed_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		exec.ID, exec.TaskID, exec.WorkflowID, exec.AgentID, exec.Role, exec.Provider, exec.Model, exec.Effort, exec.PromptVersion, exec.Status, exec.DurationMS, exec.ErrorClass, exec.StartedAt, exec.CompletedAt,
+		`INSERT INTO agent_executions (id, task_id, workflow_id, agent_id, role, provider, model, effort, prompt_version, input_hash, status, duration_ms, error_class, started_at, completed_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		exec.ID, exec.TaskID, exec.WorkflowID, exec.AgentID, exec.Role, exec.Provider, exec.Model, exec.Effort, exec.PromptVersion, exec.InputHash, exec.Status, exec.DurationMS, exec.ErrorClass, exec.StartedAt, exec.CompletedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("record agent execution: %w", err)
@@ -299,7 +299,7 @@ func (r *Repository) ListExecutions(ctx context.Context, limit int) ([]Execution
 
 	rows, err := r.db.QueryContext(
 		ctx,
-		`SELECT id, COALESCE(task_id,''), COALESCE(workflow_id,''), agent_id, role, provider, model, effort, prompt_version, status, duration_ms, error_class, started_at, completed_at
+		`SELECT id, COALESCE(task_id,''), COALESCE(workflow_id,''), agent_id, role, provider, model, effort, prompt_version, input_hash, status, duration_ms, error_class, started_at, completed_at
 		 FROM agent_executions ORDER BY started_at DESC LIMIT ?`,
 		limit,
 	)
@@ -311,7 +311,7 @@ func (r *Repository) ListExecutions(ctx context.Context, limit int) ([]Execution
 	var out []Execution
 	for rows.Next() {
 		var e Execution
-		if err := rows.Scan(&e.ID, &e.TaskID, &e.WorkflowID, &e.AgentID, &e.Role, &e.Provider, &e.Model, &e.Effort, &e.PromptVersion, &e.Status, &e.DurationMS, &e.ErrorClass, &e.StartedAt, &e.CompletedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.TaskID, &e.WorkflowID, &e.AgentID, &e.Role, &e.Provider, &e.Model, &e.Effort, &e.PromptVersion, &e.InputHash, &e.Status, &e.DurationMS, &e.ErrorClass, &e.StartedAt, &e.CompletedAt); err != nil {
 			return nil, fmt.Errorf("scan agent execution: %w", err)
 		}
 		out = append(out, e)

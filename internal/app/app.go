@@ -87,6 +87,9 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	if err := agentRepo.EnsureSeeded(ctx, comp.ID); err != nil {
 		return fmt.Errorf("seed logical agents: %w", err)
 	}
+	if err := agentRepo.EnsureDefaultPrompts(ctx); err != nil {
+		return fmt.Errorf("seed default prompts: %w", err)
+	}
 
 	wfRepo := workflow.NewRepository(db.SQL())
 	wfSvc := workflow.NewService(wfRepo)

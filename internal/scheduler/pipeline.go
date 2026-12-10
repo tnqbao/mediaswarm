@@ -91,10 +91,22 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 
 	cfg := ch.Config.WithDefaults()
 	var records []provider.SourceRecord
-	var prompt string
+	var prompt, promptVersion, inputHash string
 
 	if cfg.ContentMode == company.ContentModeCreative {
 		prompt = buildCreativePrompt(ch, cfg)
+		promptVersion = agent.PromptKeyCreativeProposal + "@inline"
+		if p.agents != nil {
+			if pv, pvErr := p.agents.GetActivePrompt(ctx, agent.PromptKeyCreativeProposal); pvErr == nil {
+				prompt, inputHash = agent.RenderPrompt(pv.Template, map[string]string{
+					"topic":        ch.Topic,
+					"tone":         cfg.Tone,
+					"locale":       cfg.Locale,
+					"instructions": cfg.EditorialPrompt,
+				})
+				promptVersion = fmt.Sprintf("%s@v%d", pv.Key, pv.Version)
+			}
+		}
 	}
 
 	if cfg.ContentMode != company.ContentModeCreative {
@@ -116,6 +128,23 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 		}
 
 		prompt = buildResearchPrompt(ch, cfg, records)
+		promptVersion = agent.PromptKeyResearchProposal + "@inline"
+		if p.agents != nil {
+			if pv, pvErr := p.agents.GetActivePrompt(ctx, agent.PromptKeyResearchProposal); pvErr == nil {
+				var srcBuf strings.Builder
+				for _, rec := range records {
+					fmt.Fprintf(&srcBuf, "- Title: %s | URL: %s | Summary: %s\n", rec.Title, rec.CanonicalURL, rec.Summary)
+				}
+				prompt, inputHash = agent.RenderPrompt(pv.Template, map[string]string{
+					"topic":        ch.Topic,
+					"tone":         cfg.Tone,
+					"locale":       cfg.Locale,
+					"instructions": cfg.EditorialPrompt,
+					"sources":      strings.TrimSpace(srcBuf.String()),
+				})
+				promptVersion = fmt.Sprintf("%s@v%d", pv.Key, pv.Version)
+			}
+		}
 	}
 
 	role := agent.RoleResearch
@@ -157,7 +186,8 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 			Provider:      activeAgent.Provider,
 			Model:         req.Model,
 			Effort:        req.Effort,
-			PromptVersion: activeAgent.InstructionsVersion,
+			PromptVersion: promptVersion,
+			InputHash:     inputHash,
 			Status:        status,
 			DurationMS:    time.Since(startedAt).Milliseconds(),
 			ErrorClass:    errClass,
