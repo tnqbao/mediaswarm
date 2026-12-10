@@ -10,6 +10,7 @@ import (
 
 	"github.com/tnqbao/mediaswarm/internal/agent"
 	"github.com/tnqbao/mediaswarm/internal/approval"
+	"github.com/tnqbao/mediaswarm/internal/budget"
 	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/production"
 	"github.com/tnqbao/mediaswarm/internal/provider"
@@ -23,6 +24,7 @@ type Pipeline struct {
 	db         *sql.DB
 	companies  *company.Repository
 	agents     *agent.Repository
+	budgets    *budget.Repository
 	workflows  *workflow.Service
 	research   *research.Service
 	intel      provider.IntelligenceProvider
@@ -65,6 +67,11 @@ func NewPipeline(
 
 func (p *Pipeline) WithAgents(repo *agent.Repository) *Pipeline {
 	p.agents = repo
+	return p
+}
+
+func (p *Pipeline) WithBudgets(repo *budget.Repository) *Pipeline {
+	p.budgets = repo
 	return p
 }
 
@@ -169,8 +176,48 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 		req.Effort = activeAgent.Effort
 	}
 
+	var agyOpKey string
+	if p.budgets != nil {
+		agyOpKey = fmt.Sprintf("agy:%s:%s", wf.ID, t.ID)
+		if t.ID == "" {
+			agyOpKey = fmt.Sprintf("agy:%s:%d", wf.ID, time.Now().UTC().UnixNano())
+		}
+		scopeDate := time.Now().UTC().Format("2006-01-02")
+		if err := p.budgets.Reserve(ctx, agyOpKey, scopeDate, ch.CompanyID, ch.ID, "antigravity", "agent_call"); err != nil {
+			return err
+		}
+	}
+
 	startedAt := time.Now().UTC()
 	res, err := p.intel.Execute(ctx, req)
+	if p.budgets != nil && agyOpKey != "" {
+		if err != nil {
+			_ = p.budgets.Settle(ctx, agyOpKey, budget.StatusUnknown)
+		}
+		if err == nil {
+			_ = p.budgets.Settle(ctx, agyOpKey, budget.StatusSettled)
+			one := float64(1)
+			_ = p.budgets.RecordUsage(ctx, budget.UsageRecord{
+				Provider:       "antigravity",
+				ChannelID:      ch.ID,
+				OperationKey:   agyOpKey,
+				UsageType:      "agent_call",
+				ObservedAmount: &one,
+				Unit:           "calls",
+			})
+			if res.Usage != nil && res.Usage.TotalTokens > 0 {
+				tot := float64(res.Usage.TotalTokens)
+				_ = p.budgets.RecordUsage(ctx, budget.UsageRecord{
+					Provider:       "antigravity",
+					ChannelID:      ch.ID,
+					OperationKey:   agyOpKey,
+					UsageType:      "total_tokens",
+					ObservedAmount: &tot,
+					Unit:           "tokens",
+				})
+			}
+		}
+	}
 	if activeAgent != nil && p.agents != nil {
 		status := "completed"
 		errClass := ""
@@ -371,6 +418,15 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 	}
 
 	mediaType := provider.MediaType(cfg.MediaType)
+	var museOpKey string
+	if p.budgets != nil {
+		museOpKey = fmt.Sprintf("muse:%s:%s:%s", wf.ID, propRev.ID, mediaType)
+		scopeDate := time.Now().UTC().Format("2006-01-02")
+		if err := p.budgets.Reserve(ctx, museOpKey, scopeDate, ch.CompanyID, ch.ID, "muse", string(mediaType)); err != nil {
+			return err
+		}
+	}
+
 	finalRev, qc, err := p.production.ProduceAndReview(ctx, t.WorkflowID, production.ContentBrief{
 		ProposalRevisionID: propRev.ID,
 		ContentMode:        contentMode,
@@ -384,6 +440,23 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		Prompt:             prop.Rationale,
 		SourceRefs:         prop.SourceURLs,
 	})
+	if p.budgets != nil && museOpKey != "" {
+		if err != nil {
+			_ = p.budgets.Settle(ctx, museOpKey, budget.StatusUnknown)
+		}
+		if err == nil {
+			_ = p.budgets.Settle(ctx, museOpKey, budget.StatusSettled)
+			one := float64(1)
+			_ = p.budgets.RecordUsage(ctx, budget.UsageRecord{
+				Provider:       "muse",
+				ChannelID:      ch.ID,
+				OperationKey:   museOpKey,
+				UsageType:      string(mediaType),
+				ObservedAmount: &one,
+				Unit:           "jobs",
+			})
+		}
+	}
 	if err != nil {
 		return err
 	}
