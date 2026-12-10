@@ -77,11 +77,11 @@ func (ctrl *Controller) providerHealth(c *gin.Context) {
 		results = append(results, h)
 	}
 
-	fbPages, err := ctrl.repo.CountFacebookConnections(ctx)
+	fbTotal, fbVerified, err := ctrl.repo.CountFacebookConnections(ctx)
 	fbHealth := provider.ProviderHealth{
 		Provider:     "facebook",
 		Readiness:    provider.ReadinessNotConfigured,
-		Capabilities: map[string]bool{"publish_photo": false, "publish_reel": false, "insights": false},
+		Capabilities: map[string]bool{"configured": false, "publish_photo": false, "publish_reel": false, "insights": false},
 		Message:      "no Facebook Page connected yet",
 		CheckedAt:    time.Now().UTC(),
 	}
@@ -89,10 +89,15 @@ func (ctrl *Controller) providerHealth(c *gin.Context) {
 		fbHealth.Readiness = provider.ReadinessDegraded
 		fbHealth.Message = "failed to query Facebook Page connections"
 	}
-	if err == nil && fbPages > 0 {
+	if err == nil && fbTotal > 0 && fbVerified == 0 {
+		fbHealth.Readiness = provider.ReadinessAuthRequired
+		fbHealth.Capabilities["configured"] = true
+		fbHealth.Message = "Facebook Page configured but capability probe has not verified publish permissions"
+	}
+	if err == nil && fbVerified > 0 {
 		fbHealth.Readiness = provider.ReadinessReady
-		fbHealth.Capabilities = map[string]bool{"publish_photo": true, "publish_reel": true, "insights": true}
-		fbHealth.Message = "Facebook Page connection(s) configured (live publish requires owner Gate 2 approval)"
+		fbHealth.Capabilities = map[string]bool{"configured": true, "publish_photo": true, "publish_reel": true, "insights": true}
+		fbHealth.Message = "Facebook Page connection(s) verified via capability probe (live publish requires Gate 2 approval)"
 	}
 	results = append(results, fbHealth)
 

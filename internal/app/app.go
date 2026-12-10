@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -122,19 +123,32 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		apprSvc = approval.NewService(approval.NewRepository(db.SQL()), wfSvc, compRepo, tgClient, cfg.TelegramOwner, logger)
 	}
 
+	var bgWG sync.WaitGroup
 	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil)
 	if apprSvc != nil {
-		go apprSvc.RunPoller(ctx)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			apprSvc.RunPoller(ctx)
+		}()
 	}
 
 	schedRunner := scheduler.NewRunner(taskQueue, compRepo, pipeline.Handlers(), scheduler.Config{
 		Workers:     cfg.MuseConcurrency,
 		MaxAttempts: cfg.MaxStageAttempts,
 	}, logger)
-	go schedRunner.Start(ctx)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		schedRunner.Start(ctx)
+	}()
 
 	planner := scheduler.NewDailyPlanner(db.SQL(), compRepo, wfSvc, taskQueue, logger)
-	go planner.Start(ctx, 5*time.Minute)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		planner.Start(ctx, 5*time.Minute)
+	}()
 
 	checkers := []ops.HealthChecker{agyClient, museClient}
 	if tgClient != nil {
@@ -144,7 +158,11 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 
 	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
-	return srv.Start(ctx)
+	serveErr := srv.Start(ctx)
+
+	stop()
+	bgWG.Wait()
+	return serveErr
 }
 
 func buildMuse(ctx context.Context, cfg *config.Config, key []byte, logger *slog.Logger) (*muse.Controller, *muse.BrowserDriver, error) {

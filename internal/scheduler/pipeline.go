@@ -154,7 +154,10 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 		return nil
 	}
 
-	wf, _ = p.workflows.GetWorkflow(ctx, wf.ID)
+	wf, err = p.workflows.GetWorkflow(ctx, wf.ID)
+	if err != nil {
+		return fmt.Errorf("reload workflow for Gate 1 proposal: %w", err)
+	}
 	summary := buildProposalSummary(cfg.ContentMode, brief.Title, brief.Caption, records, sourceURLs)
 	return p.approvals.SendProposalApproval(ctx, wf, propRev, summary)
 }

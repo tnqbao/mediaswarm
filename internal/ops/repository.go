@@ -14,13 +14,19 @@ func NewRepository(db *sql.DB) *Repository {
 	return &Repository{db: db}
 }
 
-func (r *Repository) CountFacebookConnections(ctx context.Context) (int, error) {
-	var count int
-	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM channel_connections WHERE platform = 'facebook'`).Scan(&count); err != nil {
-		return 0, fmt.Errorf("count facebook connections: %w", err)
+func (r *Repository) CountFacebookConnections(ctx context.Context) (total int, verified int, err error) {
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM channel_connections WHERE platform = 'facebook'`).Scan(&total); err != nil {
+		return 0, 0, fmt.Errorf("count facebook connections: %w", err)
 	}
 
-	return count, nil
+	if err := r.db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(1) FROM channel_connections WHERE platform = 'facebook' AND capability_snapshot LIKE '%"can_publish_photo":true%'`,
+	).Scan(&verified); err != nil {
+		return 0, 0, fmt.Errorf("count verified facebook connections: %w", err)
+	}
+
+	return total, verified, nil
 }
 
 func (r *Repository) WorkflowCounts(ctx context.Context) (map[string]int, error) {
