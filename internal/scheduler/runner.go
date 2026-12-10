@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tnqbao/mediaswarm/internal/company"
+	"github.com/tnqbao/mediaswarm/internal/provider"
 	"github.com/tnqbao/mediaswarm/internal/task"
 )
 
@@ -115,13 +117,17 @@ func (r *Runner) RunOnce(ctx context.Context, workerID string) (bool, error) {
 		return true, fmt.Errorf("no handler registered for task type %q", claimed.Type)
 	}
 
-	hbCtx, stopHB := context.WithCancel(ctx)
-	go r.heartbeatLoop(hbCtx, claimed.ID, workerID)
-	execErr := handler(ctx, *claimed)
-	stopHB()
+	execCtx, cancelExec := context.WithCancel(ctx)
+	go r.heartbeatLoop(execCtx, cancelExec, claimed.ID, workerID)
+	execErr := handler(execCtx, *claimed)
+	cancelExec()
 
 	if execErr != nil {
-		_ = r.queue.Fail(ctx, claimed.ID, workerID, r.cfg.MaxAttempts, r.cfg.RetryDelay)
+		maxAttempts := r.cfg.MaxAttempts
+		if !isRetryableError(execErr) {
+			maxAttempts = 1
+		}
+		_ = r.queue.Fail(ctx, claimed.ID, workerID, maxAttempts, r.cfg.RetryDelay)
 		return true, execErr
 	}
 
@@ -164,7 +170,7 @@ func (r *Runner) recoveryLoop(ctx context.Context) {
 	}
 }
 
-func (r *Runner) heartbeatLoop(ctx context.Context, taskID, workerID string) {
+func (r *Runner) heartbeatLoop(ctx context.Context, cancel context.CancelFunc, taskID, workerID string) {
 	interval := r.cfg.LeaseTTL / 2
 	if interval < time.Second {
 		interval = time.Second
@@ -178,7 +184,24 @@ func (r *Runner) heartbeatLoop(ctx context.Context, taskID, workerID string) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = r.queue.Heartbeat(ctx, taskID, workerID, r.cfg.LeaseTTL)
+			if err := r.queue.Heartbeat(ctx, taskID, workerID, r.cfg.LeaseTTL); errors.Is(err, task.ErrNotOwned) {
+				cancel()
+				return
+			}
 		}
+	}
+}
+
+func isRetryableError(err error) bool {
+	var pErr *provider.ProviderError
+	if !errors.As(err, &pErr) {
+		return true
+	}
+
+	switch pErr.Class {
+	case provider.ErrTemporary, provider.ErrRateLimited:
+		return true
+	default:
+		return false
 	}
 }
