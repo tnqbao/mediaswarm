@@ -16,6 +16,7 @@ import (
 	"github.com/tnqbao/mediaswarm/internal/config"
 	"github.com/tnqbao/mediaswarm/internal/database"
 	"github.com/tnqbao/mediaswarm/internal/media/ffmpeg"
+	"github.com/tnqbao/mediaswarm/internal/ops"
 	"github.com/tnqbao/mediaswarm/internal/production"
 	"github.com/tnqbao/mediaswarm/internal/provider/antigravity"
 	"github.com/tnqbao/mediaswarm/internal/provider/facebook"
@@ -87,7 +88,8 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("publishing repo: %w", err)
 	}
-	pubSvc := publishing.NewService(pubRepo, wfSvc, facebook.New(cfg.MetaAPIVersion))
+	fbClient := facebook.New(cfg.MetaAPIVersion)
+	pubSvc := publishing.NewService(pubRepo, wfSvc, fbClient)
 
 	compCtrl := company.NewController(compRepo)
 	wfCtrl := workflow.NewController(wfSvc)
@@ -100,20 +102,23 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	defer museDriver.Shutdown()
 
 	agyClient := antigravity.New(cfg.AgyBin, 2*time.Minute).WithModel(cfg.AgyModel).WithEffort(cfg.AgyEffort)
-	resSvc := research.NewService(research.NewRepository(db.SQL()), wfSvc, news.New())
+	newsClient := news.New()
+	museClient := muse.New(museDriver, nil)
+	resSvc := research.NewService(research.NewRepository(db.SQL()), wfSvc, newsClient)
 	prodSvc := production.NewService(
 		production.NewRepository(db.SQL()),
 		wfSvc,
-		muse.New(museDriver, nil),
+		museClient,
 		ffmpeg.New(cfg.FFmpegBin, cfg.FFprobeBin),
 		cfg.DataDir,
 	)
 
 	taskQueue := task.NewQueue(db.SQL())
 
+	var tgClient *telegram.Client
 	var apprSvc *approval.Service
 	if cfg.TelegramBotToken != "" && cfg.TelegramMode == "polling" && cfg.TelegramOwner != 0 {
-		tgClient := telegram.New(cfg.TelegramBotToken, cfg.TelegramOwner, cfg.TelegramChatID)
+		tgClient = telegram.New(cfg.TelegramBotToken, cfg.TelegramOwner, cfg.TelegramChatID)
 		apprSvc = approval.NewService(approval.NewRepository(db.SQL()), wfSvc, compRepo, tgClient, cfg.TelegramOwner, logger)
 	}
 
@@ -132,7 +137,13 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	planner := scheduler.NewDailyPlanner(db.SQL(), compRepo, wfSvc, taskQueue, logger)
 	go planner.Start(ctx, 5*time.Minute)
 
-	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl)
+	checkers := []ops.HealthChecker{agyClient, museClient}
+	if tgClient != nil {
+		checkers = append(checkers, tgClient)
+	}
+	opsCtrl := ops.NewController(db.SQL(), compRepo, checkers...)
+
+	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
 	return srv.Start(ctx)
 }
@@ -179,6 +190,25 @@ func MigrateUp(cfg *config.Config, logger *slog.Logger) error {
 
 	logger.Info("migrations completed", "applied", applied)
 	return nil
+}
+
+func Backup(cfg *config.Config, destPath string) (ops.BackupManifest, error) {
+	db, err := database.Open(cfg.DBPath)
+	if err != nil {
+		return ops.BackupManifest{}, err
+	}
+	defer func() { _ = db.Close() }()
+
+	return ops.CreateBackup(context.Background(), db.SQL(), ops.BackupOptions{
+		DBPath:        cfg.DBPath,
+		DataDir:       cfg.DataDir,
+		MasterKeyFile: cfg.MasterKeyFile,
+		DestPath:      destPath,
+	})
+}
+
+func Restore(cfg *config.Config, srcPath string, dryRun bool) (ops.RestoreResult, error) {
+	return ops.RestoreBackup(srcPath, cfg.DataDir, dryRun)
 }
 
 func Doctor(cfg *config.Config) DoctorReport {

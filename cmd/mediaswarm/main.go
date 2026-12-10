@@ -38,9 +38,44 @@ func run(args []string) error {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(report)
+	case "backup":
+		return runBackup(args[1:], cfg)
+	case "restore":
+		return runRestore(args[1:], cfg)
 	default:
-		return fmt.Errorf("unknown command %q (supported: serve, migrate up, doctor)", command)
+		return fmt.Errorf("unknown command %q (supported: serve, migrate up, doctor, backup, restore)", command)
 	}
+}
+
+func runBackup(args []string, cfg *config.Config) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: mediaswarm backup <dest.tar.gz>")
+	}
+
+	manifest, err := app.Backup(cfg, args[0])
+	if err != nil {
+		return err
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(manifest)
+}
+
+func runRestore(args []string, cfg *config.Config) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: mediaswarm restore <src.tar.gz> [--verify]")
+	}
+
+	dryRun := len(args) > 1 && (args[1] == "--verify" || args[1] == "--dry-run")
+	res, err := app.Restore(cfg, args[0], dryRun)
+	if err != nil {
+		return err
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(res)
 }
 
 func runMigrate(args []string, cfg *config.Config, logger interface{ Info(string, ...any) }) error {
