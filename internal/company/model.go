@@ -68,7 +68,7 @@ func DefaultChannelConfig() ChannelConfig {
 	return ChannelConfig{
 		ContentMode:    ContentModeResearch,
 		Locale:         "vi-VN",
-		MediaType:      "text_to_image",
+		MediaType:      "image",
 		AspectRatio:    "1:1",
 		Timezone:       "UTC",
 		PublishingMode: PublishingModeImmediate,
@@ -112,7 +112,7 @@ func (c ChannelConfig) Validate() error {
 	}
 
 	switch c.MediaType {
-	case "text_to_image", "text_to_video", "image_to_video":
+	case "image", "text_to_video", "image_to_video":
 	default:
 		return fmt.Errorf("%w: unsupported media_type %q", ErrInvalidInput, c.MediaType)
 	}

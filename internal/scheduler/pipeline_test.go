@@ -238,7 +238,7 @@ func TestCreativeModeSkipsRSSAndResearchRejectsUnverifiedSource(t *testing.T) {
 		Config: company.ChannelConfig{
 			ContentMode: company.ContentModeCreative,
 			Locale:      "vi-VN",
-			MediaType:   "text_to_image",
+			MediaType:   "image",
 		},
 	})
 	if err != nil {

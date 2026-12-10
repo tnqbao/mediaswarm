@@ -35,7 +35,7 @@ func TestChannelCRUDAndConfigValidation(t *testing.T) {
 			EditorialPrompt: "Write poetic Vietnamese reflections.",
 			Tone:            "reflective",
 			Locale:          "vi-VN",
-			MediaType:       "text_to_image",
+			MediaType:       "image",
 			AspectRatio:     "4:5",
 			Timezone:        "Asia/Ho_Chi_Minh",
 			PublishingMode:  PublishingModeScheduled,
