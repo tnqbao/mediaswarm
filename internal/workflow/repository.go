@@ -232,7 +232,7 @@ func ApplyApprovalTx(ctx context.Context, tx *sql.Tx, workflowID string, input A
 		return Workflow{}, err
 	}
 
-	if input.Decision == "approve" || input.Decision == "revise" {
+	if input.Decision == "approve" || input.Decision == "revise" || input.Decision == "new_topic" {
 		if err := enqueueNextStageTx(ctx, tx, workflowID, input.Gate, input.Decision, now); err != nil {
 			return Workflow{}, err
 		}
@@ -259,7 +259,7 @@ func enqueueNextStageTx(ctx context.Context, tx *sql.Tx, workflowID, gate, decis
 	case gate == "gate2" && decision == "approve":
 		stage = "publish"
 		priority = 10
-	case gate == "gate1" && decision == "revise":
+	case gate == "gate1" && (decision == "revise" || decision == "new_topic"):
 		stage = "research"
 		priority = 6
 	case gate == "gate2" && decision == "revise":

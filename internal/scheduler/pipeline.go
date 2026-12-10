@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -47,10 +48,6 @@ func NewPipeline(
 	queue *task.Queue,
 	feedURLs []string,
 ) *Pipeline {
-	if len(feedURLs) == 0 {
-		feedURLs = []string{"https://feeds.bbci.co.uk/news/technology/rss.xml"}
-	}
-
 	return &Pipeline{
 		db:         db,
 		companies:  companies,
@@ -97,8 +94,12 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 	}
 
 	cfg := ch.Config.WithDefaults()
+	prevTopics := p.listPreviousProposalTopics(ctx, wf.ID)
+	lastDecision := p.lastGate1Decision(ctx, wf.ID)
+
 	var records []provider.SourceRecord
 	var prompt, promptVersion, inputHash string
+	usedWebSearch := false
 
 	if cfg.ContentMode == company.ContentModeCreative {
 		prompt = buildCreativePrompt(ch, cfg)
@@ -114,6 +115,7 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 				promptVersion = fmt.Sprintf("%s@v%d", pv.Key, pv.Version)
 			}
 		}
+		prompt = appendRevisionGuidance(prompt, prevTopics, lastDecision)
 	}
 
 	if cfg.ContentMode != company.ContentModeCreative {
@@ -122,35 +124,42 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 			feeds = p.feedURLs
 		}
 
-		records, err = p.research.FetchSources(ctx, provider.ResearchRequest{
-			FeedURLs: feeds,
-			MaxItems: 5,
-		})
-		if err != nil {
-			return err
-		}
-
-		if len(records) == 0 {
-			return provider.NewError("research", provider.ErrInvalidInput, "no research sources fetched for channel", nil)
-		}
-
-		prompt = buildResearchPrompt(ch, cfg, records)
-		promptVersion = agent.PromptKeyResearchProposal + "@inline"
-		if p.agents != nil {
-			if pv, pvErr := p.agents.GetActivePrompt(ctx, agent.PromptKeyResearchProposal); pvErr == nil {
-				var srcBuf strings.Builder
-				for _, rec := range records {
-					fmt.Fprintf(&srcBuf, "- Title: %s | URL: %s | Summary: %s\n", rec.Title, rec.CanonicalURL, rec.Summary)
-				}
-				prompt, inputHash = agent.RenderPrompt(pv.Template, map[string]string{
-					"topic":        ch.Topic,
-					"tone":         cfg.Tone,
-					"locale":       cfg.Locale,
-					"instructions": cfg.EditorialPrompt,
-					"sources":      strings.TrimSpace(srcBuf.String()),
-				})
-				promptVersion = fmt.Sprintf("%s@v%d", pv.Key, pv.Version)
+		if len(feeds) > 0 {
+			records, err = p.research.FetchSources(ctx, provider.ResearchRequest{
+				FeedURLs: feeds,
+				MaxItems: 5,
+			})
+			if err != nil {
+				return err
 			}
+
+			if len(records) == 0 {
+				return provider.NewError("research", provider.ErrInvalidInput, "no research sources fetched for channel", nil)
+			}
+
+			prompt = buildResearchPrompt(ch, cfg, records)
+			promptVersion = agent.PromptKeyResearchProposal + "@inline"
+			if p.agents != nil {
+				if pv, pvErr := p.agents.GetActivePrompt(ctx, agent.PromptKeyResearchProposal); pvErr == nil {
+					var srcBuf strings.Builder
+					for _, rec := range records {
+						fmt.Fprintf(&srcBuf, "- Title: %s | URL: %s | Summary: %s\n", rec.Title, rec.CanonicalURL, rec.Summary)
+					}
+					prompt, inputHash = agent.RenderPrompt(pv.Template, map[string]string{
+						"topic":        ch.Topic,
+						"tone":         cfg.Tone,
+						"locale":       cfg.Locale,
+						"instructions": cfg.EditorialPrompt,
+						"sources":      strings.TrimSpace(srcBuf.String()),
+					})
+					promptVersion = fmt.Sprintf("%s@v%d", pv.Key, pv.Version)
+				}
+			}
+			prompt = appendRevisionGuidance(prompt, prevTopics, lastDecision)
+		} else {
+			usedWebSearch = true
+			prompt = buildWebResearchPrompt(ch, cfg, prevTopics, lastDecision)
+			promptVersion = agent.PromptKeyResearchProposal + "@web_search"
 		}
 	}
 
@@ -251,9 +260,49 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 		Caption     string   `json:"caption"`
 		ImagePrompt string   `json:"image_prompt"`
 		SourceRefs  []string `json:"source_refs"`
+		Sources     []struct {
+			Title string `json:"title"`
+			URL   string `json:"url"`
+		} `json:"sources"`
 	}
 	if err := json.Unmarshal([]byte(res.Text), &brief); err != nil {
 		return provider.NewError("antigravity", provider.ErrUpstreamChanged, "invalid proposal JSON from agent", err)
+	}
+
+	if usedWebSearch {
+		seen := make(map[string]struct{})
+		for _, src := range brief.Sources {
+			u := strings.TrimSpace(src.URL)
+			if !isValidHTTPURL(u) {
+				continue
+			}
+			if _, ok := seen[u]; ok {
+				continue
+			}
+			seen[u] = struct{}{}
+			brief.SourceRefs = append(brief.SourceRefs, u)
+			records = append(records, provider.SourceRecord{
+				Publisher:    "web_search",
+				CanonicalURL: u,
+				Title:        strings.TrimSpace(src.Title),
+				ObservedAt:   time.Now().UTC(),
+			})
+		}
+		for _, ref := range brief.SourceRefs {
+			u := strings.TrimSpace(ref)
+			if !isValidHTTPURL(u) {
+				continue
+			}
+			if _, ok := seen[u]; ok {
+				continue
+			}
+			seen[u] = struct{}{}
+			records = append(records, provider.SourceRecord{
+				Publisher:    "web_search",
+				CanonicalURL: u,
+				ObservedAt:   time.Now().UTC(),
+			})
+		}
 	}
 
 	sourceURLs, err := resolveProposalSources(cfg.ContentMode, records, brief.SourceRefs)
@@ -288,33 +337,157 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 	if err != nil {
 		return fmt.Errorf("reload workflow for Gate 1 proposal: %w", err)
 	}
-	summary := buildProposalSummary(cfg.ContentMode, brief.Title, brief.Caption, records, sourceURLs)
+	summary := buildProposalSummary(ch, cfg, wf, usedWebSearch, brief.Title, brief.Caption, brief.ImagePrompt, records, sourceURLs)
 	return p.approvals.SendProposalApproval(ctx, wf, propRev, summary)
 }
 
-func buildProposalSummary(contentMode, title, caption string, records []provider.SourceRecord, cited []string) string {
+func buildProposalSummary(ch company.Channel, cfg company.ChannelConfig, wf workflow.Workflow, usedWebSearch bool, title, caption, imagePrompt string, records []provider.SourceRecord, cited []string) string {
 	var b strings.Builder
-	if contentMode == company.ContentModeCreative {
-		b.WriteString("[Creative Mode — Original Content]\n")
-	}
-	fmt.Fprintf(&b, "Tiêu đề: %s\n\nCaption:\n%s", title, caption)
 
-	if contentMode != company.ContentModeCreative && len(cited) > 0 {
+	chName := strings.TrimSpace(cfg.DisplayName)
+	if chName == "" {
+		chName = ch.Key
+	}
+	platform := strings.TrimSpace(cfg.Platform)
+	if platform == "" {
+		platform = "Facebook"
+	}
+
+	modeLabel := "Tin tức (RSS)"
+	if cfg.ContentMode == company.ContentModeCreative {
+		modeLabel = "Sáng tạo (AI tự viết)"
+	} else if usedWebSearch {
+		modeLabel = "Tin tức (AI tự tìm web)"
+	}
+
+	mediaLabel := "Ảnh"
+	if cfg.MediaType == string(provider.MediaTextToVideo) || cfg.MediaType == string(provider.MediaImageToVideo) {
+		mediaLabel = "Video"
+	}
+
+	schedLabel := "Đăng ngay sau khi duyệt"
+	if wf.NextActionAt != nil && strings.TrimSpace(*wf.NextActionAt) != "" {
+		schedLabel = strings.TrimSpace(*wf.NextActionAt)
+	} else if cfg.PublishingMode == company.PublishingModeScheduled && len(cfg.PostingTimes) > 0 {
+		schedLabel = "Theo lịch (" + strings.Join(cfg.PostingTimes, ", ") + ")"
+	}
+
+	fmt.Fprintf(&b, "📺 Kênh: %s (%s)\n", chName, platform)
+	fmt.Fprintf(&b, "🧭 Chế độ: %s\n", modeLabel)
+	fmt.Fprintf(&b, "🎬 Định dạng: %s | ⏰ %s\n", mediaLabel, schedLabel)
+	fmt.Fprintf(&b, "\n📝 Tiêu đề:\n%s\n", strings.TrimSpace(title))
+	fmt.Fprintf(&b, "\n✍️ Nội dung (Caption):\n%s", strings.TrimSpace(caption))
+
+	if strings.TrimSpace(imagePrompt) != "" {
+		fmt.Fprintf(&b, "\n\n🎨 Ý tưởng hình ảnh:\n%s", strings.TrimSpace(imagePrompt))
+	}
+
+	if cfg.ContentMode != company.ContentModeCreative && len(cited) > 0 {
 		titleByURL := make(map[string]string, len(records))
 		for _, rec := range records {
 			titleByURL[rec.CanonicalURL] = rec.Title
 		}
-		b.WriteString("\n\nNguồn tham khảo:")
+		b.WriteString("\n\n🔗 Nguồn tham khảo:")
 		for _, u := range cited {
 			if t := titleByURL[u]; t != "" {
-				fmt.Fprintf(&b, "\n- %s (%s)", t, u)
+				fmt.Fprintf(&b, "\n• %s\n  %s", t, u)
 			} else {
-				fmt.Fprintf(&b, "\n- %s", u)
+				fmt.Fprintf(&b, "\n• %s", u)
 			}
 		}
 	}
 
 	return b.String()
+}
+
+func buildWebResearchPrompt(ch company.Channel, cfg company.ChannelConfig, prevTopics []string, lastDecision string) string {
+	chName := strings.TrimSpace(cfg.DisplayName)
+	if chName == "" {
+		chName = ch.Key
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b,
+		`Use your built-in web search tool to research fresh, current, real-world news or trending stories matching this channel.
+Channel: %s
+Topic / Idea: %s
+Editorial instructions: %s
+Tone: %s
+Locale / Language: %s
+
+Return ONLY valid JSON with fields:
+- "title": catchy headline in the channel's locale
+- "caption": engaging social media post caption in the channel's locale
+- "image_prompt": detailed visual prompt in English describing the accompanying illustration/photo
+- "source_refs": array of at least 1 real http/https URL you actually found via web search
+- "sources": array of objects {"title": "...", "url": "..."} matching source_refs
+
+Do NOT fabricate URLs or news events. Search across diverse reputable sources (not just a single outlet).`,
+		chName, ch.Topic, cfg.EditorialPrompt, cfg.Tone, cfg.Locale,
+	)
+
+	return appendRevisionGuidance(b.String(), prevTopics, lastDecision)
+}
+
+func appendRevisionGuidance(prompt string, prevTopics []string, lastDecision string) string {
+	if len(prevTopics) == 0 && lastDecision == "" {
+		return prompt
+	}
+
+	var b strings.Builder
+	b.WriteString(prompt)
+	if lastDecision == "new_topic" {
+		b.WriteString("\n\nIMPORTANT: The owner asked for a COMPLETELY DIFFERENT topic/story. Do NOT reuse, rephrase, or pick any of these previously proposed topics:")
+		for _, t := range prevTopics {
+			fmt.Fprintf(&b, "\n- %s", t)
+		}
+	} else if lastDecision == "revise" && len(prevTopics) > 0 {
+		fmt.Fprintf(&b, "\n\nNote: The owner asked to revise the previous proposal (%q). Produce a stronger, clearer, more engaging version.", prevTopics[0])
+	}
+	return b.String()
+}
+
+func (p *Pipeline) listPreviousProposalTopics(ctx context.Context, workflowID string) []string {
+	if p.db == nil {
+		return nil
+	}
+	rows, err := p.db.QueryContext(ctx, `SELECT payload_json FROM workflow_revisions WHERE workflow_id = ? AND kind = 'proposal' ORDER BY revision_no DESC LIMIT 5`, workflowID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var topics []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var payload struct {
+			Topic string `json:"topic"`
+		}
+		if err := json.Unmarshal([]byte(raw), &payload); err == nil && strings.TrimSpace(payload.Topic) != "" {
+			topics = append(topics, strings.TrimSpace(payload.Topic))
+		}
+	}
+	return topics
+}
+
+func (p *Pipeline) lastGate1Decision(ctx context.Context, workflowID string) string {
+	if p.db == nil {
+		return ""
+	}
+	var decision string
+	_ = p.db.QueryRowContext(ctx, `SELECT decision FROM approvals WHERE workflow_id = ? AND gate = 'gate1' ORDER BY decided_at DESC LIMIT 1`, workflowID).Scan(&decision)
+	return strings.TrimSpace(decision)
+}
+
+func isValidHTTPURL(raw string) bool {
+	u, err := url.ParseRequestURI(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 func buildCreativePrompt(ch company.Channel, cfg company.ChannelConfig) string {
@@ -470,13 +643,24 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		return fmt.Errorf("load final artifact path: %w", err)
 	}
 
-	previewCaption := prop.Angle
-	if externalPageID != "" {
-		previewCaption = fmt.Sprintf("Page: %s\n%s", externalPageID, previewCaption)
+	chName := strings.TrimSpace(cfg.DisplayName)
+	if chName == "" {
+		chName = ch.Key
 	}
+	platform := strings.TrimSpace(cfg.Platform)
+	if platform == "" {
+		platform = "Facebook"
+	}
+
+	var previewBuf strings.Builder
+	fmt.Fprintf(&previewBuf, "📺 Kênh: %s (%s)\n", chName, platform)
 	if scheduleAt != "" {
-		previewCaption = fmt.Sprintf("Schedule (UTC): %s\n%s", scheduleAt, previewCaption)
+		fmt.Fprintf(&previewBuf, "⏰ Lịch đăng: %s\n", scheduleAt)
+	} else {
+		previewBuf.WriteString("⏰ Lịch đăng: Đăng ngay sau khi duyệt\n")
 	}
+	fmt.Fprintf(&previewBuf, "\n✍️ Caption:\n%s", strings.TrimSpace(prop.Angle))
+	previewCaption := previewBuf.String()
 
 	isVideo := mediaType == provider.MediaTextToVideo || mediaType == provider.MediaImageToVideo
 	wf, err = p.workflows.GetWorkflow(ctx, t.WorkflowID)

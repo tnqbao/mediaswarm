@@ -217,7 +217,7 @@ func resolveGateNextState(gate, decision string) (workflow.State, error) {
 		switch decision {
 		case "approve":
 			return workflow.StateIdeaApproved, nil
-		case "revise":
+		case "revise", "new_topic":
 			return workflow.StateResearching, nil
 		case "reject":
 			return workflow.StateRejected, nil

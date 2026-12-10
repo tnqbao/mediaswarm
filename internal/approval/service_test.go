@@ -55,12 +55,14 @@ func TestTelegramApprovalGatesReplayAndCommands(t *testing.T) {
 				sentMessages = append(sentMessages, txt)
 			}
 			if rm, ok := body["reply_markup"].(map[string]any); ok {
-				if rows, ok := rm["inline_keyboard"].([]any); ok && len(rows) > 0 {
-					if firstRow, ok := rows[0].([]any); ok {
-						for _, btn := range firstRow {
-							if b, ok := btn.(map[string]any); ok {
-								if cb, ok := b["callback_data"].(string); ok {
-									sentCallbacks = append(sentCallbacks, cb)
+				if rows, ok := rm["inline_keyboard"].([]any); ok {
+					for _, rawRow := range rows {
+						if row, ok := rawRow.([]any); ok {
+							for _, btn := range row {
+								if b, ok := btn.(map[string]any); ok {
+									if cb, ok := b["callback_data"].(string); ok {
+										sentCallbacks = append(sentCallbacks, cb)
+									}
 								}
 							}
 						}
@@ -106,8 +108,8 @@ func TestTelegramApprovalGatesReplayAndCommands(t *testing.T) {
 		t.Fatalf("SendProposalApproval: %v", err)
 	}
 
-	if len(sentCallbacks) != 3 {
-		t.Fatalf("expected 3 inline callback buttons, got %d", len(sentCallbacks))
+	if len(sentCallbacks) != 4 {
+		t.Fatalf("expected 4 inline callback buttons on gate1, got %d", len(sentCallbacks))
 	}
 	approveCB := sentCallbacks[0]
 
