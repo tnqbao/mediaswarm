@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MediaSwarm — Operations & Health</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f8fafc; --border:#334155; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --accent:#38bdf8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+    header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 16px 24px; border-bottom: 1px solid var(--border); background: #0b1220; }
+    h1 { margin: 0; font-size: 18px; }
+    h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); }
+    main { max-width: 1180px; margin: 20px auto; padding: 0 16px 40px; display: grid; gap: 16px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    input, select, textarea { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px; font: inherit; font-size: 13px; }
+    button { background: var(--accent); color: #0b1220; border: 0; border-radius: 6px; padding: 7px 12px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button.secondary { background: #334155; color: var(--text); }
+    button.danger { background: var(--err); color: #fff; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; text-transform: uppercase; }
+    .b-ready, .b-running, .b-published { background: rgba(34,197,94,.2); color: #86efac; }
+    .b-paused, .b-not_configured, .b-auth_required, .b-degraded { background: rgba(245,158,11,.2); color: #fcd34d; }
+    .b-blocked, .b-failed { background: rgba(239,68,68,.2); color: #fca5a5; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .errbox { color: #fca5a5; font-size: 13px; margin-top: 8px; }
+    .hidden { display: none; }
+    form.grid-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-top: 12px; }
+    form.grid-form textarea { grid-column: 1 / -1; min-height: 54px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>MediaSwarm — Admin &amp; Health</h1>
+      <div class="muted">Single-owner self-hosted operations console (Telegram remains daily approvals UI)</div>
+    </div>
+    <div class="row">
+      <input id="tokenInput" type="password" placeholder="MEDIASWARM_ADMIN_TOKEN" style="width:240px">
+      <button id="connectBtn">Connect</button>
+      <button id="refreshBtn" class="secondary">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="authNotice" class="card">
+      Enter your <code>MEDIASWARM_ADMIN_TOKEN</code> above and click <b>Connect</b> to inspect provider health, channels, workflows, and events.
+      <div id="authError" class="errbox"></div>
+    </div>
+
+    <div id="dashboard" class="hidden" style="display:grid; gap:16px;">
+      <div class="grid-2">
+        <section class="card">
+          <h2>Company Control</h2>
+          <div class="row" style="justify-content:space-between">
+            <div>
+              <strong id="compName">—</strong>
+              <span id="compStatus" class="badge">—</span>
+              <div class="muted">Timezone: <span id="compTz">—</span></div>
+            </div>
+            <div class="row">
+              <button id="resumeBtn">Resume</button>
+              <button id="pauseBtn" class="danger">Pause</button>
+            </div>
+          </div>
+          <div style="margin-top:12px" class="grid-2">
+            <div>
+              <div class="muted">Workflows by State</div>
+              <pre id="wfCounts" class="muted" style="margin:4px 0 0;white-space:pre-wrap"></pre>
+            </div>
+            <div>
+              <div class="muted">Tasks by Status</div>
+              <pre id="taskCounts" class="muted" style="margin:4px 0 0;white-space:pre-wrap"></pre>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Provider Health (Live Probes)</h2>
+          <table>
+            <thead><tr><th>Provider</th><th>Readiness</th><th>Details</th></tr></thead>
+            <tbody id="providersBody"></tbody>
+          </table>
+        </section>
+      </div>
+
+      <section class="card">
+        <h2>Channels</h2>
+        <table>
+          <thead><tr><th>Key</th><th>Mode</th><th>Topic</th><th>Media</th><th>Schedule</th><th>Enabled</th><th>Action</th></tr></thead>
+          <tbody id="channelsBody"></tbody>
+        </table>
+        <form id="createChannelForm" class="grid-form">
+          <input name="key" placeholder="key (e.g. night-stories)" required>
+          <input name="topic" placeholder="topic" required>
+          <select name="content_mode">
+            <option value="research">research</option>
+            <option value="creative">creative</option>
+          </select>
+          <select name="media_type">
+            <option value="image">image</option>
+            <option value="text_to_video">text_to_video</option>
+            <option value="image_to_video">image_to_video</option>
+          </select>
+          <input name="locale" value="vi-VN" placeholder="locale">
+          <input name="timezone" value="Asia/Ho_Chi_Minh" placeholder="IANA timezone">
+          <select name="publishing_mode">
+            <option value="immediate">immediate</option>
+            <option value="scheduled">scheduled</option>
+          </select>
+          <input name="posting_times" placeholder="posting times (e.g. 09:00,21:00)">
+          <input name="source_urls" placeholder="RSS URLs (comma-separated, research mode)">
+          <textarea name="editorial_prompt" placeholder="editorial prompt / voice guidelines"></textarea>
+          <div><button type="submit">Add Channel</button></div>
+        </form>
+        <div id="channelMsg" class="muted" style="margin-top:6px"></div>
+      </section>
+
+      <div class="grid-2">
+        <section class="card">
+          <h2>Recent Publications</h2>
+          <table>
+            <thead><tr><th>ID</th><th>Workflow</th><th>State</th></tr></thead>
+            <tbody id="pubsBody"></tbody>
+          </table>
+        </section>
+
+        <section class="card">
+          <h2>Recent Events</h2>
+          <table>
+            <thead><tr><th>Seq</th><th>Type</th><th>Time (UTC)</th></tr></thead>
+            <tbody id="eventsBody"></tbody>
+          </table>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    const getToken = () => sessionStorage.getItem('ms_admin_token') || '';
+    const setToken = t => sessionStorage.setItem('ms_admin_token', t);
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ 'Authorization': 'Bearer ' + getToken() }, opts.headers || {});
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    }
+
+    function badge(val) {
+      const cls = 'badge b-' + String(val || '').toLowerCase();
+      return `<span class="${cls}">${esc(val)}</span>`;
+    }
+
+    function esc(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function refresh() {
+      $('authError').textContent = '';
+      if (!getToken()) return;
+      try {
+        const [ov, ph] = await Promise.all([api('/api/v1/ops/overview'), api('/api/v1/health/providers')]);
+        $('authNotice').classList.add('hidden');
+        $('dashboard').classList.remove('hidden');
+
+        $('compName').textContent = ov.company.name;
+        $('compStatus').className = 'badge b-' + ov.company.status;
+        $('compStatus').textContent = ov.company.status;
+        $('compTz').textContent = ov.company.timezone;
+        $('wfCounts').textContent = JSON.stringify(ov.workflow_counts || {}, null, 2);
+        $('taskCounts').textContent = JSON.stringify(ov.task_counts || {}, null, 2);
+
+        $('providersBody').innerHTML = (ph.providers || []).map(p =>
+          `<tr><td><b>${esc(p.provider)}</b></td><td>${badge(p.readiness)}</td><td class="muted">${esc(p.message)}</td></tr>`
+        ).join('');
+
+        $('channelsBody').innerHTML = (ov.channels || []).map(ch => {
+          const cfg = ch.config || {};
+          const sched = cfg.publishing_mode === 'scheduled' ? `${cfg.timezone} ${(cfg.posting_times||[]).join(',')}` : 'immediate';
+          return `<tr>
+            <td><b>${esc(ch.key)}</b></td>
+            <td>${esc(cfg.content_mode)}</td>
+            <td>${esc(ch.topic)}</td>
+            <td>${esc(cfg.media_type)}</td>
+            <td class="muted">${esc(sched)}</td>
+            <td>${ch.enabled ? 'yes' : 'no'}</td>
+            <td><button class="secondary" onclick="toggleChannel('${esc(ch.id)}', ${!ch.enabled})">${ch.enabled ? 'Disable' : 'Enable'}</button></td>
+          </tr>`;
+        }).join('');
+
+        $('pubsBody').innerHTML = (ov.recent_publications || []).map(p =>
+          `<tr><td class="muted">${esc(p.id.slice(0,8))}</td><td class="muted">${esc(p.workflow_id.slice(0,8))}</td><td>${badge(p.state)}</td></tr>`
+        ).join('') || '<tr><td colspan="3" class="muted">No publications yet</td></tr>';
+
+        $('eventsBody').innerHTML = (ov.recent_events || []).map(e =>
+          `<tr><td class="muted">${e.sequence}</td><td>${esc(e.event_type)}</td><td class="muted">${esc(e.created_at)}</td></tr>`
+        ).join('') || '<tr><td colspan="3" class="muted">No events yet</td></tr>';
+      } catch (err) {
+        $('authNotice').classList.remove('hidden');
+        $('dashboard').classList.add('hidden');
+        $('authError').textContent = err.message;
+      }
+    }
+
+    window.toggleChannel = async (id, enabled) => {
+      await api('/api/v1/channels/' + id, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled })
+      });
+      refresh();
+    };
+
+    $('connectBtn').onclick = () => { setToken($('tokenInput').value.trim()); refresh(); };
+    $('refreshBtn').onclick = refresh;
+    $('resumeBtn').onclick = async () => { await api('/api/v1/company/resume', { method: 'POST' }); refresh(); };
+    $('pauseBtn').onclick = async () => { await api('/api/v1/company/pause', { method: 'POST' }); refresh(); };
+
+    $('createChannelForm').onsubmit = async e => {
+      e.preventDefault();
+      $('channelMsg').textContent = '';
+      const fd = new FormData(e.target);
+      const splitCSV = v => String(v || '').split(',').map(s => s.trim()).filter(Boolean);
+      try {
+        await api('/api/v1/channels', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            key: fd.get('key'),
+            topic: fd.get('topic'),
+            daily_target: 1,
+            config: {
+              content_mode: fd.get('content_mode'),
+              media_type: fd.get('media_type'),
+              locale: fd.get('locale'),
+              timezone: fd.get('timezone'),
+              publishing_mode: fd.get('publishing_mode'),
+              posting_times: splitCSV(fd.get('posting_times')),
+              source_urls: splitCSV(fd.get('source_urls')),
+              editorial_prompt: fd.get('editorial_prompt')
+            }
+          })
+        });
+        e.target.reset();
+        $('channelMsg').textContent = 'Channel created.';
+        refresh();
+      } catch (err) {
+        $('channelMsg').textContent = 'Error: ' + err.message;
+      }
+    };
+
+    if (getToken()) { $('tokenInput').value = getToken(); refresh(); }
+  </script>
+</body>
+</html>
