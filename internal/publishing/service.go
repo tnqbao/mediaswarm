@@ -65,7 +65,7 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 		return Publication{}, err
 	}
 
-	caption, mediaPath, err := verifyApprovedPayloadAndArtifact(approved)
+	caption, mediaPath, err := verifyApprovedPayloadAndArtifact(approved, input.IsReel)
 	if err != nil {
 		return Publication{}, err
 	}
@@ -214,17 +214,26 @@ func (s *Service) CollectInsights(ctx context.Context, publicationID string) ([]
 	return s.repo.SaveInsights(ctx, pub.ID, pub.ChannelID, snap)
 }
 
-func verifyApprovedPayloadAndArtifact(approved ApprovedRevision) (string, string, error) {
+func verifyApprovedPayloadAndArtifact(approved ApprovedRevision, isReel bool) (string, string, error) {
 	sum := sha256.Sum256([]byte(approved.PayloadJSON))
 	if hex.EncodeToString(sum[:]) != approved.Digest {
 		return "", "", ErrApprovalMismatch
 	}
 
 	var payload struct {
-		Caption string `json:"caption"`
+		Caption   string             `json:"caption"`
+		MediaType provider.MediaType `json:"media_type"`
 	}
 	if err := json.Unmarshal([]byte(approved.PayloadJSON), &payload); err != nil {
 		return "", "", fmt.Errorf("parse approved revision payload: %w", err)
+	}
+
+	if payload.MediaType == provider.MediaImage && isReel {
+		return "", "", ErrApprovalMismatch
+	}
+
+	if (payload.MediaType == provider.MediaTextToVideo || payload.MediaType == provider.MediaImageToVideo) && !isReel {
+		return "", "", ErrApprovalMismatch
 	}
 
 	if strings.TrimSpace(payload.Caption) == "" {
