@@ -148,22 +148,27 @@ func (r *Repository) RecordApproval(ctx context.Context, workflowID string, inpu
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var storedDigest string
+	expectedKind := "proposal"
+	if input.Gate == "gate2" {
+		expectedKind = "final"
+	}
+
+	var latestID, storedDigest string
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT digest FROM content_revisions WHERE id = ? AND workflow_id = ?`,
-		input.RevisionID, workflowID,
-	).Scan(&storedDigest)
+		`SELECT id, digest FROM content_revisions WHERE workflow_id = ? AND kind = ? ORDER BY revision_no DESC LIMIT 1`,
+		workflowID, expectedKind,
+	).Scan(&latestID, &storedDigest)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		return Workflow{}, ErrNotFound
 	}
 
 	if err != nil {
-		return Workflow{}, fmt.Errorf("lookup revision digest: %w", err)
+		return Workflow{}, fmt.Errorf("lookup latest %s revision: %w", expectedKind, err)
 	}
 
-	if storedDigest != input.Digest {
+	if latestID != input.RevisionID || storedDigest != input.Digest {
 		return Workflow{}, ErrDigestMismatch
 	}
 

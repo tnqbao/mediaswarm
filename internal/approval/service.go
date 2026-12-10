@@ -128,11 +128,12 @@ func (s *Service) RunPoller(ctx context.Context) {
 		}
 
 		for _, upd := range updates {
+			if err := s.ProcessUpdate(ctx, upd); err != nil {
+				s.logger.Warn("process telegram update failed; will retry without advancing offset", "update_id", upd.UpdateID, "error", err)
+				break
+			}
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1
-			}
-			if err := s.ProcessUpdate(ctx, upd); err != nil {
-				s.logger.Warn("process telegram update failed", "update_id", upd.UpdateID, "error", err)
 			}
 		}
 	}
@@ -207,7 +208,9 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 
 	reply := fmt.Sprintf("Recorded %s (%s) -> %s", target.Decision, target.Gate, wf.State)
 	_ = s.tg.AnswerCallback(ctx, cb.ID, reply)
-	return s.tg.SendMessage(ctx, fmt.Sprintf("Updated (%s): %s", target.Gate, wf.State), nil)
+	// Confirmation delivery is best-effort after the approval is durably committed.
+	_ = s.tg.SendMessage(ctx, fmt.Sprintf("Updated (%s): %s", target.Gate, wf.State), nil)
+	return nil
 }
 
 func (s *Service) handleCommand(ctx context.Context, msg *telegram.Message) error {
