@@ -40,6 +40,10 @@ func NewDailyPlanner(db *sql.DB, companies *company.Repository, workflows *workf
 
 // PlanDate ensures each enabled channel has at most one daily_run for localDate and enqueues its target workflows.
 func (p *DailyPlanner) PlanDate(ctx context.Context, now time.Time) (int, error) {
+	if err := p.RecoverMissingReconcileTasks(ctx, now); err != nil {
+		return 0, err
+	}
+
 	comp, err := p.companies.GetCompany(ctx)
 	if err != nil {
 		return 0, err
@@ -187,6 +191,44 @@ func (p *DailyPlanner) recoverMissingResearchTasks(ctx context.Context, dailyRun
 	for _, wfID := range missing {
 		if _, err := p.queue.Enqueue(ctx, wfID, nil, "research", 5, now); err != nil {
 			return fmt.Errorf("recover research task for workflow %s: %w", wfID, err)
+		}
+	}
+
+	return nil
+}
+
+// RecoverMissingReconcileTasks re-enqueues deduplicated reconcile tasks for any
+// in-flight processing publication that lost its pending reconcile task after a crash.
+func (p *DailyPlanner) RecoverMissingReconcileTasks(ctx context.Context, now time.Time) error {
+	rows, err := p.db.QueryContext(
+		ctx,
+		`SELECT DISTINCT p.workflow_id FROM publications p
+		 WHERE p.state = 'processing'
+		 AND NOT EXISTS (
+		   SELECT 1 FROM tasks t
+		   WHERE t.workflow_id = p.workflow_id AND t.type = 'reconcile' AND t.status IN ('queued', 'running')
+		 )`,
+	)
+	if err != nil {
+		return fmt.Errorf("query processing publications missing reconcile task: %w", err)
+	}
+	defer rows.Close()
+
+	var missing []string
+	for rows.Next() {
+		var wfID string
+		if err := rows.Scan(&wfID); err != nil {
+			return fmt.Errorf("scan missing reconcile workflow id: %w", err)
+		}
+		missing = append(missing, wfID)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, wfID := range missing {
+		if _, err := p.queue.Enqueue(ctx, wfID, nil, "reconcile", 5, now); err != nil {
+			return fmt.Errorf("recover reconcile task for workflow %s: %w", wfID, err)
 		}
 	}
 
