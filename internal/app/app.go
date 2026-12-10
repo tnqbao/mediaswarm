@@ -14,6 +14,7 @@ import (
 
 	"github.com/tnqbao/mediaswarm/internal/agent"
 	"github.com/tnqbao/mediaswarm/internal/approval"
+	"github.com/tnqbao/mediaswarm/internal/budget"
 	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/config"
 	"github.com/tnqbao/mediaswarm/internal/database"
@@ -91,6 +92,11 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		return fmt.Errorf("seed default prompts: %w", err)
 	}
 
+	budgetRepo := budget.NewRepository(db.SQL())
+	if err := budgetRepo.EnsureDefaultLimits(ctx, comp.ID); err != nil {
+		return fmt.Errorf("seed default budget limits: %w", err)
+	}
+
 	wfRepo := workflow.NewRepository(db.SQL())
 	wfSvc := workflow.NewService(wfRepo)
 
@@ -138,7 +144,7 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	}
 
 	var bgWG sync.WaitGroup
-	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil).WithAgents(agentRepo)
+	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil).WithAgents(agentRepo).WithBudgets(budgetRepo)
 	if apprSvc != nil {
 		bgWG.Add(1)
 		go func() {
@@ -170,8 +176,9 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	}
 	opsCtrl := ops.NewController(db.SQL(), compRepo, checkers...)
 	agentCtrl := agent.NewController(agentRepo, compRepo)
+	budgetCtrl := budget.NewController(budgetRepo)
 
-	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl, agentCtrl)
+	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl, agentCtrl, budgetCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
 	serveErr := srv.Start(ctx)
 
