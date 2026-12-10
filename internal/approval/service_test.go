@@ -108,8 +108,8 @@ func TestTelegramApprovalGatesReplayAndCommands(t *testing.T) {
 		t.Fatalf("SendProposalApproval: %v", err)
 	}
 
-	if len(sentCallbacks) != 4 {
-		t.Fatalf("expected 4 inline callback buttons on gate1, got %d", len(sentCallbacks))
+	if len(sentCallbacks) != 5 {
+		t.Fatalf("expected 5 inline callback buttons on gate1, got %d", len(sentCallbacks))
 	}
 	approveCB := sentCallbacks[0]
 
@@ -183,5 +183,44 @@ func TestTelegramApprovalGatesReplayAndCommands(t *testing.T) {
 	}
 	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE type = 'research' AND status = 'queued' AND priority = 9`).Scan(&queuedResearch); err != nil || queuedResearch != 1 {
 		t.Fatalf("expected 1 high-priority queued research task, got %d (err=%v)", queuedResearch, err)
+	}
+
+	// Test interactive Gate 1 feedback button: tap feedback -> type custom feedback -> persisted in approvals.reason and research queued.
+	wf2, err := wfSvc.CreateWorkflow(ctx, channels[0].ID, nil)
+	if err != nil {
+		t.Fatalf("create wf2: %v", err)
+	}
+	wf2, _ = wfSvc.Transition(ctx, wf2.ID, wf2.Version, workflow.StateResearching)
+	rev2, _ := wfSvc.CreateRevision(ctx, wf2.ID, "proposal", nil, `{"topic":"Old"}`)
+	wf2, _ = wfSvc.Transition(ctx, wf2.ID, wf2.Version, workflow.StateIdeaReviewPending)
+
+	mu.Lock()
+	sentCallbacks = nil
+	mu.Unlock()
+
+	if err := svc.SendProposalApproval(ctx, wf2, rev2, "Old draft"); err != nil {
+		t.Fatalf("SendProposalApproval wf2: %v", err)
+	}
+	feedbackCB := sentCallbacks[1] // second button on row 1 is "💬 Góp ý sửa"
+	if err := svc.ProcessUpdate(ctx, telegram.Update{
+		UpdateID:      15,
+		CallbackQuery: &telegram.CallbackQuery{ID: "cb-fb", From: telegram.User{ID: 1001}, Data: feedbackCB},
+	}); err != nil {
+		t.Fatalf("feedback callback failed: %v", err)
+	}
+	if err := svc.ProcessUpdate(ctx, telegram.Update{
+		UpdateID: 16,
+		Message:  &telegram.Message{From: telegram.User{ID: 1001}, Chat: telegram.Chat{ID: 1001}, Text: "Viết ngắn gọn hơn và giọng văn u tối hơn"},
+	}); err != nil {
+		t.Fatalf("feedback text failed: %v", err)
+	}
+
+	gotWF2, _ := wfSvc.GetWorkflow(ctx, wf2.ID)
+	if gotWF2.State != workflow.StateResearching {
+		t.Fatalf("expected RESEARCHING after feedback, got %s", gotWF2.State)
+	}
+	var savedReason string
+	if err := db.SQL().QueryRowContext(ctx, `SELECT reason FROM approvals WHERE workflow_id = ? AND gate = 'gate1'`, wf2.ID).Scan(&savedReason); err != nil || savedReason != "Viết ngắn gọn hơn và giọng văn u tối hơn" {
+		t.Fatalf("expected saved feedback reason, got %q (err=%v)", savedReason, err)
 	}
 }

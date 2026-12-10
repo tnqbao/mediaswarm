@@ -95,7 +95,8 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 
 	cfg := ch.Config.WithDefaults()
 	prevTopics := p.listPreviousProposalTopics(ctx, wf.ID)
-	lastDecision := p.lastGate1Decision(ctx, wf.ID)
+	lastDecision, lastFeedback := p.lastGateDecisionAndReason(ctx, wf.ID, "gate1")
+	prevDraft := p.latestProposalSnapshot(ctx, wf.ID)
 
 	var records []provider.SourceRecord
 	var prompt, promptVersion, inputHash string
@@ -115,7 +116,7 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 				promptVersion = fmt.Sprintf("%s@v%d", pv.Key, pv.Version)
 			}
 		}
-		prompt = appendRevisionGuidance(prompt, prevTopics, lastDecision)
+		prompt = appendRevisionGuidance(prompt, prevTopics, lastDecision, lastFeedback, prevDraft)
 	}
 
 	if cfg.ContentMode != company.ContentModeCreative {
@@ -155,10 +156,10 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 					promptVersion = fmt.Sprintf("%s@v%d", pv.Key, pv.Version)
 				}
 			}
-			prompt = appendRevisionGuidance(prompt, prevTopics, lastDecision)
+			prompt = appendRevisionGuidance(prompt, prevTopics, lastDecision, lastFeedback, prevDraft)
 		} else {
 			usedWebSearch = true
-			prompt = buildWebResearchPrompt(ch, cfg, prevTopics, lastDecision)
+			prompt = buildWebResearchPrompt(ch, cfg, prevTopics, lastDecision, lastFeedback, prevDraft)
 			promptVersion = agent.PromptKeyResearchProposal + "@web_search"
 		}
 	}
@@ -402,7 +403,13 @@ func buildProposalSummary(ch company.Channel, cfg company.ChannelConfig, wf work
 	return b.String()
 }
 
-func buildWebResearchPrompt(ch company.Channel, cfg company.ChannelConfig, prevTopics []string, lastDecision string) string {
+type proposalDraft struct {
+	Title       string `json:"topic"`
+	Caption     string `json:"angle"`
+	ImagePrompt string `json:"rationale"`
+}
+
+func buildWebResearchPrompt(ch company.Channel, cfg company.ChannelConfig, prevTopics []string, lastDecision, lastFeedback string, prevDraft *proposalDraft) string {
 	chName := strings.TrimSpace(cfg.DisplayName)
 	if chName == "" {
 		chName = ch.Key
@@ -428,11 +435,11 @@ Do NOT fabricate URLs or news events. Search across diverse reputable sources (n
 		chName, ch.Topic, cfg.EditorialPrompt, cfg.Tone, cfg.Locale,
 	)
 
-	return appendRevisionGuidance(b.String(), prevTopics, lastDecision)
+	return appendRevisionGuidance(b.String(), prevTopics, lastDecision, lastFeedback, prevDraft)
 }
 
-func appendRevisionGuidance(prompt string, prevTopics []string, lastDecision string) string {
-	if len(prevTopics) == 0 && lastDecision == "" {
+func appendRevisionGuidance(prompt string, prevTopics []string, lastDecision, lastFeedback string, prevDraft *proposalDraft) string {
+	if len(prevTopics) == 0 && lastDecision == "" && strings.TrimSpace(lastFeedback) == "" {
 		return prompt
 	}
 
@@ -443,10 +450,33 @@ func appendRevisionGuidance(prompt string, prevTopics []string, lastDecision str
 		for _, t := range prevTopics {
 			fmt.Fprintf(&b, "\n- %s", t)
 		}
-	} else if lastDecision == "revise" && len(prevTopics) > 0 {
-		fmt.Fprintf(&b, "\n\nNote: The owner asked to revise the previous proposal (%q). Produce a stronger, clearer, more engaging version.", prevTopics[0])
+	} else if lastDecision == "revise" {
+		if fb := strings.TrimSpace(lastFeedback); fb != "" {
+			b.WriteString("\n\nIMPORTANT — OWNER REVISION FEEDBACK: Keep the SAME core topic/story (do NOT switch to a completely different article unless asked). Revise the previous draft strictly according to the owner's feedback below:")
+			fmt.Fprintf(&b, "\nOwner feedback: %s", fb)
+			if prevDraft != nil {
+				fmt.Fprintf(&b, "\nPrevious title: %s\nPrevious caption: %s\nPrevious image_prompt: %s", prevDraft.Title, prevDraft.Caption, prevDraft.ImagePrompt)
+			}
+		} else if len(prevTopics) > 0 {
+			fmt.Fprintf(&b, "\n\nNote: The owner asked to revise the previous proposal (%q). Keep the same core topic and produce a stronger, clearer, more engaging version.", prevTopics[0])
+		}
 	}
 	return b.String()
+}
+
+func (p *Pipeline) latestProposalSnapshot(ctx context.Context, workflowID string) *proposalDraft {
+	if p.db == nil {
+		return nil
+	}
+	var raw string
+	if err := p.db.QueryRowContext(ctx, `SELECT payload_json FROM workflow_revisions WHERE workflow_id = ? AND kind = 'proposal' ORDER BY revision_no DESC LIMIT 1`, workflowID).Scan(&raw); err != nil {
+		return nil
+	}
+	var d proposalDraft
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		return nil
+	}
+	return &d
 }
 
 func (p *Pipeline) listPreviousProposalTopics(ctx context.Context, workflowID string) []string {
@@ -475,13 +505,13 @@ func (p *Pipeline) listPreviousProposalTopics(ctx context.Context, workflowID st
 	return topics
 }
 
-func (p *Pipeline) lastGate1Decision(ctx context.Context, workflowID string) string {
+func (p *Pipeline) lastGateDecisionAndReason(ctx context.Context, workflowID, gate string) (string, string) {
 	if p.db == nil {
-		return ""
+		return "", ""
 	}
-	var decision string
-	_ = p.db.QueryRowContext(ctx, `SELECT decision FROM approvals WHERE workflow_id = ? AND gate = 'gate1' ORDER BY decided_at DESC LIMIT 1`, workflowID).Scan(&decision)
-	return strings.TrimSpace(decision)
+	var decision, reason sql.NullString
+	_ = p.db.QueryRowContext(ctx, `SELECT decision, reason FROM approvals WHERE workflow_id = ? AND gate = ? ORDER BY decided_at DESC LIMIT 1`, workflowID, gate).Scan(&decision, &reason)
+	return strings.TrimSpace(decision.String), strings.TrimSpace(reason.String)
 }
 
 func isValidHTTPURL(raw string) bool {
@@ -602,6 +632,11 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		}
 	}
 
+	mediaPrompt := prop.Rationale
+	if g2Dec, g2Reason := p.lastGateDecisionAndReason(ctx, wf.ID, "gate2"); g2Dec == "revise" && g2Reason != "" {
+		mediaPrompt = strings.TrimSpace(mediaPrompt) + ". Owner revision instruction: " + g2Reason
+	}
+
 	finalRev, qc, err := p.production.ProduceAndReview(ctx, t.WorkflowID, production.ContentBrief{
 		ProposalRevisionID: propRev.ID,
 		ContentMode:        contentMode,
@@ -612,7 +647,7 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		Locale:             locale,
 		MediaType:          mediaType,
 		AspectRatio:        cfg.AspectRatio,
-		Prompt:             prop.Rationale,
+		Prompt:             mediaPrompt,
 		SourceRefs:         prop.SourceURLs,
 	})
 	if p.budgets != nil && museOpKey != "" {

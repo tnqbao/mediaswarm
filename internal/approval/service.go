@@ -203,10 +203,13 @@ func (s *Service) createGateButtons(ctx context.Context, workflowID, gate string
 		specRows = [][]btnSpec{
 			{
 				{key: "approve", label: "✅ Duyệt"},
-				{key: "revise", label: "✏️ Sửa lại"},
+				{key: "feedback", label: "💬 Góp ý sửa"},
 			},
 			{
+				{key: "revise", label: "✏️ Sửa nhanh"},
 				{key: "new_topic", label: "🔍 Kiếm nội dung khác"},
+			},
+			{
 				{key: "reject", label: "❌ Bỏ qua"},
 			},
 		}
@@ -214,6 +217,9 @@ func (s *Service) createGateButtons(ctx context.Context, workflowID, gate string
 		specRows = [][]btnSpec{
 			{
 				{key: "approve", label: "🚀 Đăng bài"},
+				{key: "feedback", label: "💬 Góp ý sửa"},
+			},
+			{
 				{key: "revise", label: "🔄 Tạo lại"},
 				{key: "reject", label: "❌ Hủy"},
 			},
@@ -260,6 +266,22 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 	}
 
 	actor := formatOwnerActor(cb.From.ID)
+
+	if peeked, pErr := s.repo.PeekCallbackAction(ctx, data, actor); pErr == nil && peeked.Decision == "feedback" {
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Nhập góp ý chỉnh sửa")
+		s.setWizard(wizardState{
+			step:       "approval_feedback",
+			callbackID: data,
+			gate:       peeked.Gate,
+			actor:      actor,
+		})
+		prompt := "💬 Nhập góp ý để AI chỉnh sửa lại bài viết này (giữ nguyên chủ đề, ví dụ: \"Viết ngắn gọn hơn, giọng văn u tối hơn, đổi tiêu đề hấp dẫn hơn\"):"
+		if peeked.Gate == "gate2" {
+			prompt = "💬 Nhập góp ý để tạo lại ảnh/bản hoàn chỉnh (ví dụ: \"Ảnh sáng hơn, góc chụp cận cảnh hơn, màu điện ảnh\"):"
+		}
+		return s.tg.SendMessage(ctx, prompt, menuOnlyRow())
+	}
+
 	target, wf, err := s.repo.ConsumeAndApprove(ctx, data, actor)
 	if errors.Is(err, ErrCallbackUnavailable) {
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Nút này đã được xử lý hoặc hết hạn")

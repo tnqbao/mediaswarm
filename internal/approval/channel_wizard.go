@@ -135,10 +135,13 @@ func (s *Service) sendPagePicker(ctx context.Context, pages []facebook.ManagedPa
 }
 
 type wizardState struct {
-	step      string
-	channelID string
-	pages     []facebook.ManagedPage
-	expiresAt time.Time
+	step       string
+	channelID  string
+	callbackID string
+	gate       string
+	actor      string
+	pages      []facebook.ManagedPage
+	expiresAt  time.Time
 }
 
 func (s *Service) setWizard(st wizardState) {
@@ -482,6 +485,30 @@ func (s *Service) handleWizardText(ctx context.Context, text string) (bool, erro
 	}
 
 	switch wiz.step {
+	case "approval_feedback":
+		feedback := strings.TrimSpace(text)
+		if feedback == "" {
+			return true, s.tg.SendMessage(ctx, "⚠️ Vui lòng nhập nội dung góp ý (hoặc bấm Về menu để hủy):", menuOnlyRow())
+		}
+		target, wf, err := s.repo.ConsumeAndApproveWithReason(ctx, wiz.callbackID, wiz.actor, feedback)
+		s.clearWizard()
+		if err != nil {
+			return true, s.tg.SendMessage(ctx, "⚠️ Không thể gửi góp ý: bài viết đã được xử lý hoặc phiên đã hết hạn.", menuOnlyRow())
+		}
+		chLabel := ""
+		if ch, chErr := s.companies.GetChannel(ctx, wf.ChannelID); chErr == nil {
+			chLabel = channelLabel(ch)
+		}
+		chSuffix := ""
+		if chLabel != "" {
+			chSuffix = " cho kênh " + chLabel
+		}
+		actionNote := "AI đang chỉnh sửa lại nội dung theo đúng góp ý của bạn và sẽ gửi duyệt lại ngay."
+		if target.Gate == "gate2" {
+			actionNote = "Hệ thống đang tạo lại ảnh/bản hoàn chỉnh theo đúng góp ý của bạn và sẽ gửi duyệt lại ngay."
+		}
+		return true, s.tg.SendMessage(ctx, fmt.Sprintf("💬 Đã nhận góp ý%s:\n\"%s\"\n\n%s", chSuffix, feedback, actionNote), nil)
+
 	case "add_fb_token":
 		pages, err := s.fbLister.ListManagedPages(ctx, text)
 		if err != nil {
