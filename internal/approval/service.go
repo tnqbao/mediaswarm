@@ -18,13 +18,16 @@ import (
 
 const callbackTTL = 48 * time.Hour
 
+type ApprovalHook func(ctx context.Context, gate, workflowID, revisionID string) error
+
 type Service struct {
-	repo      *Repository
-	workflows *workflow.Service
-	companies *company.Repository
-	tg        *telegram.Client
-	ownerID   int64
-	logger    *slog.Logger
+	repo       *Repository
+	workflows  *workflow.Service
+	companies  *company.Repository
+	tg         *telegram.Client
+	ownerID    int64
+	logger     *slog.Logger
+	onApproved ApprovalHook
 }
 
 func NewService(repo *Repository, workflows *workflow.Service, companies *company.Repository, tg *telegram.Client, ownerID int64, logger *slog.Logger) *Service {
@@ -40,6 +43,11 @@ func NewService(repo *Repository, workflows *workflow.Service, companies *compan
 		ownerID:   ownerID,
 		logger:    logger,
 	}
+}
+
+func (s *Service) WithOnApproved(hook ApprovalHook) *Service {
+	s.onApproved = hook
+	return s
 }
 
 func (s *Service) SendProposalApproval(ctx context.Context, wf workflow.Workflow, rev workflow.Revision, summary string) error {
@@ -204,6 +212,12 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 	if err != nil {
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Approval rejected: workflow state changed")
 		return nil
+	}
+
+	if target.Decision == "approve" && s.onApproved != nil {
+		if err := s.onApproved(ctx, target.Gate, target.WorkflowID, target.RevisionID); err != nil {
+			s.logger.Warn("post-approval stage enqueue failed", "gate", target.Gate, "workflow_id", target.WorkflowID, "error", err)
+		}
 	}
 
 	reply := fmt.Sprintf("Recorded %s (%s) -> %s", target.Decision, target.Gate, wf.State)
