@@ -39,7 +39,7 @@ func (stubIntel) Health(_ context.Context) (provider.ProviderHealth, error) {
 }
 
 func (stubIntel) Execute(_ context.Context, _ provider.AgentRequest) (provider.AgentResult, error) {
-	return provider.AgentResult{Text: `{"title":"AI Milestone","caption":"Verified AI update","image_prompt":"Editorial illustration"}`}, nil
+	return provider.AgentResult{Text: `{"title":"AI Milestone","caption":"Verified AI update","image_prompt":"Editorial illustration","source_refs":["https://example.com/news"]}`}, nil
 }
 
 type stubMuseDriver struct{ mediaURL string }
