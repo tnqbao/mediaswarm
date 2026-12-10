@@ -39,6 +39,8 @@ type ChannelConfig struct {
 	Timezone        string   `json:"timezone"`
 	PublishingMode  string   `json:"publishing_mode"`
 	PostingTimes    []string `json:"posting_times,omitempty"`
+	StyleRefPath    string   `json:"style_ref_path,omitempty"`
+	StyleRefNote    string   `json:"style_ref_note,omitempty"`
 }
 
 type Channel struct {

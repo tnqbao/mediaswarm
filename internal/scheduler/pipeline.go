@@ -451,7 +451,8 @@ func appendRevisionGuidance(prompt string, prevTopics []string, lastDecision, la
 			fmt.Fprintf(&b, "\n- %s", t)
 		}
 	} else if lastDecision == "revise" {
-		if fb := strings.TrimSpace(lastFeedback); fb != "" {
+		_, cleanFB := extractFeedbackRef(lastFeedback)
+		if fb := strings.TrimSpace(cleanFB); fb != "" {
 			b.WriteString("\n\nIMPORTANT — OWNER REVISION FEEDBACK: Keep the SAME core topic/story (do NOT switch to a completely different article unless asked). Revise the previous draft strictly according to the owner's feedback below:")
 			fmt.Fprintf(&b, "\nOwner feedback: %s", fb)
 			if prevDraft != nil {
@@ -512,6 +513,20 @@ func (p *Pipeline) lastGateDecisionAndReason(ctx context.Context, workflowID, ga
 	var decision, reason sql.NullString
 	_ = p.db.QueryRowContext(ctx, `SELECT decision, reason FROM approvals WHERE workflow_id = ? AND gate = ? ORDER BY decided_at DESC LIMIT 1`, workflowID, gate).Scan(&decision, &reason)
 	return strings.TrimSpace(decision.String), strings.TrimSpace(reason.String)
+}
+
+func extractFeedbackRef(reason string) (refPath, clean string) {
+	trimmed := strings.TrimSpace(reason)
+	if !strings.HasPrefix(trimmed, "[REF_MEDIA:") {
+		return "", trimmed
+	}
+	end := strings.IndexByte(trimmed, ']')
+	if end <= len("[REF_MEDIA:") {
+		return "", trimmed
+	}
+	refPath = strings.TrimSpace(trimmed[len("[REF_MEDIA:"):end])
+	clean = strings.TrimSpace(trimmed[end+1:])
+	return refPath, clean
 }
 
 func isValidHTTPURL(raw string) bool {
@@ -647,8 +662,23 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 	}
 
 	keepMedia := false
+	var feedbackRefPath string
+	if g1Dec, g1Reason := p.lastGateDecisionAndReason(ctx, wf.ID, "gate1"); g1Dec == "revise" && g1Reason != "" {
+		if g1Ref, _ := extractFeedbackRef(g1Reason); g1Ref != "" {
+			feedbackRefPath = g1Ref
+		}
+	}
+
 	if g2Dec, g2Reason := p.lastGateDecisionAndReason(ctx, wf.ID, "gate2"); g2Dec == "revise" && g2Reason != "" {
+		g2Ref, cleanReason := extractFeedbackRef(g2Reason)
+		if g2Ref != "" {
+			feedbackRefPath = g2Ref
+		}
 		if p.intel != nil {
+			refHint := ""
+			if g2Ref != "" {
+				refHint = "\nNote: The owner attached a NEW reference image/video to match its visual style, so you MUST set keep_media to false and update image_prompt to match the attached reference."
+			}
 			revPrompt := fmt.Sprintf(
 				`You are revising a social media post based on the owner's Gate 2 feedback.
 Return ONLY valid JSON with fields:
@@ -659,8 +689,8 @@ Return ONLY valid JSON with fields:
 Current title: %s
 Current caption: %s
 Current image_prompt: %s
-Owner feedback: %s`,
-				prop.Topic, caption, mediaPrompt, g2Reason,
+Owner feedback: %s%s`,
+				prop.Topic, caption, mediaPrompt, cleanReason, refHint,
 			)
 			revReq := provider.AgentRequest{Prompt: revPrompt}
 			if p.agents != nil {
@@ -686,8 +716,23 @@ Owner feedback: %s`,
 				}
 			}
 		} else {
-			mediaPrompt = strings.TrimSpace(mediaPrompt) + ". Owner revision instruction: " + g2Reason
+			mediaPrompt = strings.TrimSpace(mediaPrompt) + ". Owner revision instruction: " + cleanReason
 		}
+		if g2Ref != "" {
+			keepMedia = false
+		}
+	}
+
+	referencePath := feedbackRefPath
+	if referencePath == "" {
+		referencePath = strings.TrimSpace(cfg.StyleRefPath)
+	}
+	if referencePath != "" && !keepMedia {
+		styleHint := "Match the visual style, lighting, color grading, and atmosphere of the attached reference image."
+		if note := strings.TrimSpace(cfg.StyleRefNote); note != "" && feedbackRefPath == "" {
+			styleHint += " Style note: " + note
+		}
+		mediaPrompt = strings.TrimSpace(mediaPrompt) + " " + styleHint
 	}
 
 	if !keepMedia {
@@ -715,6 +760,7 @@ Owner feedback: %s`,
 		Locale:             locale,
 		MediaType:          mediaType,
 		MediaOrigin:        reuseOrigin,
+		ReferencePath:      referencePath,
 		ReuseArtifactPath:  reuseArtifactPath,
 		AspectRatio:        cfg.AspectRatio,
 		Prompt:             mediaPrompt,

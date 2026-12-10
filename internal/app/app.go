@@ -153,6 +153,7 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	if apprSvc != nil {
 		apprSvc.WithChannelOnboarding(fbClient, pubSvc)
 		apprSvc.WithFacebookOAuth(cfg.MetaAppID, cfg.MetaAppSecret, cfg.PublicURL, fbClient)
+		apprSvc.WithMediaStorage(cfg.DataDir, cfg.FFmpegBin)
 		apprSvc.WithDailyReportProvider(func(rctx context.Context) (string, error) {
 			rep, rerr := repSvc.BuildDailyReport(rctx, reporting.ReportTypeDailySummary, "", "")
 			if rerr != nil {

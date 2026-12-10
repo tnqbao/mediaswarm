@@ -35,11 +35,29 @@ type Update struct {
 	CallbackQuery *CallbackQuery `json:"callback_query,omitempty"`
 }
 
+type PhotoSize struct {
+	FileID   string `json:"file_id"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	FileSize int64  `json:"file_size,omitempty"`
+}
+
+type MediaFile struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
+}
+
 type Message struct {
-	MessageID int64  `json:"message_id"`
-	From      User   `json:"from"`
-	Chat      Chat   `json:"chat"`
-	Text      string `json:"text"`
+	MessageID int64       `json:"message_id"`
+	From      User        `json:"from"`
+	Chat      Chat        `json:"chat"`
+	Text      string      `json:"text"`
+	Caption   string      `json:"caption,omitempty"`
+	Photo     []PhotoSize `json:"photo,omitempty"`
+	Video     *MediaFile  `json:"video,omitempty"`
+	Document  *MediaFile  `json:"document,omitempty"`
 }
 
 type Chat struct {
@@ -312,4 +330,62 @@ func classifyError(code int, desc string) error {
 	default:
 		return provider.NewError(providerName, provider.ErrTemporary, desc, nil)
 	}
+}
+
+const maxDownloadBytes = 25 << 20 // 25 MB
+
+// DownloadFile resolves a Telegram file_id via getFile and saves the file into destDir, returning the saved path.
+func (c *Client) DownloadFile(ctx context.Context, fileID, destDir, namePrefix string) (string, error) {
+	if strings.TrimSpace(fileID) == "" {
+		return "", provider.NewError(providerName, provider.ErrInvalidInput, "file_id is required", nil)
+	}
+
+	var fileInfo struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := c.call(ctx, "getFile", map[string]any{"file_id": fileID}, &fileInfo); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(fileInfo.FilePath) == "" {
+		return "", provider.NewError(providerName, provider.ErrUpstreamChanged, "telegram getFile returned empty file_path", nil)
+	}
+
+	fileURL := fmt.Sprintf("%s/file/bot%s/%s", c.baseURL, c.token, strings.TrimLeft(fileInfo.FilePath, "/"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", provider.NewError(providerName, provider.ErrTemporary, "download telegram file failed", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return "", provider.NewError(providerName, provider.ErrTemporary, fmt.Sprintf("telegram file download HTTP %d", resp.StatusCode), nil)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
+	if err != nil {
+		return "", provider.NewError(providerName, provider.ErrTemporary, "read telegram file failed", err)
+	}
+	if len(data) == 0 || len(data) > maxDownloadBytes {
+		return "", provider.NewError(providerName, provider.ErrInvalidInput, "telegram file size out of bounds", nil)
+	}
+
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return "", fmt.Errorf("create reference dir: %w", err)
+	}
+
+	ext := strings.ToLower(filepath.Ext(fileInfo.FilePath))
+	if ext == "" {
+		ext = ".bin"
+	}
+	outPath := filepath.Join(destDir, fmt.Sprintf("%s_%d%s", namePrefix, time.Now().UTC().UnixNano(), ext))
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		return "", fmt.Errorf("write telegram file: %w", err)
+	}
+
+	return outPath, nil
 }
