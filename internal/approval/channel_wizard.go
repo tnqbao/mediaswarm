@@ -252,6 +252,9 @@ func (s *Service) replyChannelDetail(ctx context.Context, channelID string) erro
 
 	rows := [][]telegram.InlineButton{
 		{
+			{Text: "🚀 Tạo bài đăng ngay (Ngoài lịch)", CallbackData: "ch:run_now:" + ch.ID},
+		},
+		{
 			{Text: "✏️ Sửa mô tả / Idea", CallbackData: "ch:edit_idea:" + ch.ID},
 			{Text: "🔢 Số bài/ngày", CallbackData: "ch:edit_target:" + ch.ID},
 		},
@@ -374,6 +377,24 @@ func (s *Service) handleChannelCallback(ctx context.Context, cb *telegram.Callba
 	case strings.HasPrefix(data, "ch:view:"):
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "OK")
 		return s.replyChannelDetail(ctx, strings.TrimPrefix(data, "ch:view:"))
+
+	case strings.HasPrefix(data, "ch:run_now:"):
+		chID := strings.TrimPrefix(data, "ch:run_now:")
+		ch, err := s.companies.GetChannel(ctx, chID)
+		if err != nil {
+			_ = s.tg.AnswerCallback(ctx, cb.ID, "Không tìm thấy kênh")
+			return nil
+		}
+		if _, err := s.repo.TriggerAdHocPost(ctx, chID); err != nil {
+			_ = s.tg.AnswerCallback(ctx, cb.ID, "Không thể tạo bài ngay")
+			return s.tg.SendMessage(ctx, "⚠️ Không thể kích hoạt tạo bài ngay: "+err.Error(), [][]telegram.InlineButton{backAndMenuRow("ch:view:" + chID)})
+		}
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Đang tạo bài đăng ngay!")
+		msg := fmt.Sprintf(
+			"🚀 Đã kích hoạt tạo bài đăng ngay cho kênh **%s**!\n\n• Không ảnh hưởng đến lịch đăng và chỉ tiêu hàng ngày.\n• AI đang lên ý tưởng và sẽ gửi duyệt trong khoảng 15–30 giây.",
+			channelLabel(ch),
+		)
+		return s.tg.SendMessage(ctx, msg, [][]telegram.InlineButton{backAndMenuRow("ch:view:" + chID)})
 
 	case strings.HasPrefix(data, "ch:toggle:"):
 		chID := strings.TrimPrefix(data, "ch:toggle:")

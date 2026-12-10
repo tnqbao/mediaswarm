@@ -167,4 +167,21 @@ func TestTelegramApprovalGatesReplayAndCommands(t *testing.T) {
 	if last, err := svc.repo.LastUpdateID(ctx); err != nil || last != 13 {
 		t.Fatalf("expected last update ID 13, got %d (err=%v)", last, err)
 	}
+
+	// Owner triggers ad-hoc immediate post -> workflow created with NULL daily_run_id and NULL next_action_at.
+	err = svc.ProcessUpdate(ctx, telegram.Update{
+		UpdateID:      14,
+		CallbackQuery: &telegram.CallbackQuery{ID: "cb-run-now", From: telegram.User{ID: 1001}, Data: "ch:run_now:" + channels[0].ID},
+	})
+	if err != nil {
+		t.Fatalf("ch:run_now callback failed: %v", err)
+	}
+
+	var adHocCount, queuedResearch int
+	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM workflows WHERE channel_id = ? AND daily_run_id IS NULL AND next_action_at IS NULL AND state = 'PLANNED'`, channels[0].ID).Scan(&adHocCount); err != nil || adHocCount != 1 {
+		t.Fatalf("expected 1 ad-hoc PLANNED workflow, got %d (err=%v)", adHocCount, err)
+	}
+	if err := db.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE type = 'research' AND status = 'queued' AND priority = 9`).Scan(&queuedResearch); err != nil || queuedResearch != 1 {
+		t.Fatalf("expected 1 high-priority queued research task, got %d (err=%v)", queuedResearch, err)
+	}
 }

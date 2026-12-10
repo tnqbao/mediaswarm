@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
 
@@ -234,4 +235,43 @@ func resolveGateNextState(gate, decision string) (workflow.State, error) {
 	}
 
 	return "", fmt.Errorf("invalid gate %q or decision %q", gate, decision)
+}
+
+// TriggerAdHocPost atomically creates an immediate, out-of-schedule workflow (daily_run_id = NULL,
+// next_action_at = NULL) and enqueues its initial research task without affecting daily_runs quotas.
+func (r *Repository) TriggerAdHocPost(ctx context.Context, channelID string) (string, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("begin ad-hoc post tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	wfID := uuid.NewString()
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO workflows (id, daily_run_id, channel_id, state, version, next_action_at, created_at, updated_at)
+		 VALUES (?, NULL, ?, 'PLANNED', 1, NULL, ?, ?)`,
+		wfID, channelID, nowStr, nowStr,
+	)
+	if err != nil {
+		return "", fmt.Errorf("insert ad-hoc workflow: %w", err)
+	}
+
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO tasks (id, workflow_id, agent_id, type, status, priority, attempts, run_after, created_at, updated_at)
+		 VALUES (?, ?, NULL, 'research', 'queued', 9, 0, ?, ?, ?)`,
+		uuid.NewString(), wfID, nowStr, nowStr, nowStr,
+	)
+	if err != nil {
+		return "", fmt.Errorf("enqueue ad-hoc research task: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit ad-hoc post tx: %w", err)
+	}
+
+	return wfID, nil
 }
