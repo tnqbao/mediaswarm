@@ -478,3 +478,55 @@ func classifyGraphError(status int, raw []byte) error {
 
 	return provider.NewError(providerName, provider.ErrTemporary, msg, nil)
 }
+
+const defaultOAuthScopes = "pages_show_list,pages_read_engagement,pages_manage_posts,read_insights"
+
+// BuildOAuthURL constructs the Facebook Login dialog URL for the configured Meta App.
+func (c *Client) BuildOAuthURL(appID, redirectURI, state string) string {
+	params := url.Values{}
+	params.Set("client_id", strings.TrimSpace(appID))
+	params.Set("redirect_uri", strings.TrimSpace(redirectURI))
+	params.Set("state", strings.TrimSpace(state))
+	params.Set("scope", defaultOAuthScopes)
+	params.Set("response_type", "code")
+	return fmt.Sprintf("%s/%s/dialog/oauth?%s", facebookWebRoot, c.apiVersion, params.Encode())
+}
+
+// ExchangeOAuthCode exchanges a Facebook OAuth authorization code for a user access token.
+func (c *Client) ExchangeOAuthCode(ctx context.Context, appID, appSecret, redirectURI, code string) (string, error) {
+	params := url.Values{}
+	params.Set("client_id", strings.TrimSpace(appID))
+	params.Set("client_secret", strings.TrimSpace(appSecret))
+	params.Set("redirect_uri", strings.TrimSpace(redirectURI))
+	params.Set("code", strings.TrimSpace(code))
+
+	endpoint := fmt.Sprintf("%s/%s/oauth/access_token?%s", c.baseURL, c.apiVersion, params.Encode())
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return "", provider.NewError(providerName, provider.ErrTemporary, "oauth token exchange failed", err)
+	}
+	defer resp.Body.Close()
+
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+	if err != nil {
+		return "", provider.NewError(providerName, provider.ErrTemporary, "failed reading oauth token response", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		return "", classifyGraphError(resp.StatusCode, rawResp)
+	}
+
+	var parsed struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(rawResp, &parsed); err != nil || strings.TrimSpace(parsed.AccessToken) == "" {
+		return "", provider.NewError(providerName, provider.ErrUpstreamChanged, "missing access_token in oauth response", err)
+	}
+
+	return strings.TrimSpace(parsed.AccessToken), nil
+}

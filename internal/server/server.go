@@ -71,6 +71,16 @@ func (s *Server) MountAdmin(adminToken string, registrars ...AdminRouteRegistrar
 	}
 }
 
+// MountPublicAPI registers unauthenticated public callback routes (e.g. OAuth redirects protected by CSRF state) under /api/v1.
+func (s *Server) MountPublicAPI(registrars ...RouteRegistrar) {
+	api := s.engine.Group("/api/v1")
+	for _, reg := range registrars {
+		if reg != nil {
+			reg.RegisterRoutes(api)
+		}
+	}
+}
+
 func (s *Server) Engine() *gin.Engine {
 	return s.engine
 }
