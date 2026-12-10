@@ -277,7 +277,7 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 		})
 		prompt := "💬 Nhập góp ý để AI chỉnh sửa lại bài viết này (giữ nguyên chủ đề, ví dụ: \"Viết ngắn gọn hơn, giọng văn u tối hơn, đổi tiêu đề hấp dẫn hơn\"):"
 		if peeked.Gate == "gate2" {
-			prompt = "💬 Nhập góp ý để tạo lại ảnh/bản hoàn chỉnh (ví dụ: \"Ảnh sáng hơn, góc chụp cận cảnh hơn, màu điện ảnh\"):"
+			prompt = "💬 Nhập góp ý chỉnh sửa bản hoàn chỉnh (bạn có thể yêu cầu sửa caption/hashtag, đổi ngôn ngữ, giữ nguyên ảnh, hoặc tạo lại ảnh mới — vd: \"Giữ ảnh, viết caption tiếng Thái + thêm #demkhuya\"):"
 		}
 		return s.tg.SendMessage(ctx, prompt, menuOnlyRow())
 	}

@@ -622,19 +622,87 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		scheduleAt = strings.TrimSpace(*wf.NextActionAt)
 	}
 
+	caption := prop.Angle
+	mediaPrompt := prop.Rationale
+	var reuseArtifactPath, reuseOrigin string
+
+	if prevFinal, fErr := p.workflows.LatestRevisionByKind(ctx, t.WorkflowID, "final"); fErr == nil {
+		var prevBrief struct {
+			Caption     string `json:"caption"`
+			Prompt      string `json:"prompt"`
+			MediaOrigin string `json:"media_origin"`
+		}
+		if json.Unmarshal([]byte(prevFinal.PayloadJSON), &prevBrief) == nil {
+			if strings.TrimSpace(prevBrief.Caption) != "" {
+				caption = prevBrief.Caption
+			}
+			if strings.TrimSpace(prevBrief.Prompt) != "" {
+				mediaPrompt = prevBrief.Prompt
+			}
+			reuseOrigin = prevBrief.MediaOrigin
+		}
+		if prevPath, pErr := p.production.LatestArtifactPath(ctx, prevFinal.ID); pErr == nil {
+			reuseArtifactPath = prevPath
+		}
+	}
+
+	keepMedia := false
+	if g2Dec, g2Reason := p.lastGateDecisionAndReason(ctx, wf.ID, "gate2"); g2Dec == "revise" && g2Reason != "" {
+		if p.intel != nil {
+			revPrompt := fmt.Sprintf(
+				`You are revising a social media post based on the owner's Gate 2 feedback.
+Return ONLY valid JSON with fields:
+- "keep_media": boolean (true if the owner wants to KEEP the existing image/video or ONLY asked to edit the caption/text/language/hashtags; false if the owner asked to change or regenerate the image/video)
+- "caption": the updated social media post caption (apply any language, tone, length, or hashtag edits requested by the owner; keep the original caption if the owner only asked to change the image)
+- "image_prompt": the updated visual prompt in English (only used if keep_media is false)
+
+Current title: %s
+Current caption: %s
+Current image_prompt: %s
+Owner feedback: %s`,
+				prop.Topic, caption, mediaPrompt, g2Reason,
+			)
+			revReq := provider.AgentRequest{Prompt: revPrompt}
+			if p.agents != nil {
+				if ag, agErr := p.agents.GetAgentByRole(ctx, agent.RoleCreative); agErr == nil {
+					revReq.Model = ag.Model
+					revReq.Effort = ag.Effort
+				}
+			}
+			if res, rErr := p.intel.Execute(ctx, revReq); rErr == nil {
+				var g2Edit struct {
+					KeepMedia   bool   `json:"keep_media"`
+					Caption     string `json:"caption"`
+					ImagePrompt string `json:"image_prompt"`
+				}
+				if json.Unmarshal([]byte(res.Text), &g2Edit) == nil {
+					keepMedia = g2Edit.KeepMedia
+					if strings.TrimSpace(g2Edit.Caption) != "" {
+						caption = strings.TrimSpace(g2Edit.Caption)
+					}
+					if strings.TrimSpace(g2Edit.ImagePrompt) != "" {
+						mediaPrompt = strings.TrimSpace(g2Edit.ImagePrompt)
+					}
+				}
+			}
+		} else {
+			mediaPrompt = strings.TrimSpace(mediaPrompt) + ". Owner revision instruction: " + g2Reason
+		}
+	}
+
+	if !keepMedia {
+		reuseArtifactPath = ""
+		reuseOrigin = ""
+	}
+
 	mediaType := provider.MediaType(cfg.MediaType)
 	var museOpKey string
-	if p.budgets != nil {
-		museOpKey = fmt.Sprintf("muse:%s:%s:%s", wf.ID, propRev.ID, mediaType)
+	if p.budgets != nil && reuseArtifactPath == "" {
+		museOpKey = fmt.Sprintf("muse:%s:%s:%s:%d", wf.ID, propRev.ID, mediaType, time.Now().UTC().UnixNano())
 		scopeDate := time.Now().UTC().Format("2006-01-02")
 		if err := p.budgets.Reserve(ctx, museOpKey, scopeDate, ch.CompanyID, ch.ID, "muse", string(mediaType)); err != nil {
 			return err
 		}
-	}
-
-	mediaPrompt := prop.Rationale
-	if g2Dec, g2Reason := p.lastGateDecisionAndReason(ctx, wf.ID, "gate2"); g2Dec == "revise" && g2Reason != "" {
-		mediaPrompt = strings.TrimSpace(mediaPrompt) + ". Owner revision instruction: " + g2Reason
 	}
 
 	finalRev, qc, err := p.production.ProduceAndReview(ctx, t.WorkflowID, production.ContentBrief{
@@ -643,9 +711,11 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		ExternalPageID:     externalPageID,
 		ScheduleAt:         scheduleAt,
 		Title:              prop.Topic,
-		Caption:            prop.Angle,
+		Caption:            caption,
 		Locale:             locale,
 		MediaType:          mediaType,
+		MediaOrigin:        reuseOrigin,
+		ReuseArtifactPath:  reuseArtifactPath,
 		AspectRatio:        cfg.AspectRatio,
 		Prompt:             mediaPrompt,
 		SourceRefs:         prop.SourceURLs,
@@ -663,7 +733,7 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		}
 		if err == nil {
 			_ = p.budgets.Settle(ctx, museOpKey, budget.StatusSettled)
-			if finalMeta.MediaOrigin != "source_image" {
+			if finalMeta.MediaOrigin == "muse" {
 				one := float64(1)
 				_ = p.budgets.RecordUsage(ctx, budget.UsageRecord{
 					Provider:       "muse",
@@ -710,7 +780,7 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 	} else {
 		previewBuf.WriteString("⏰ Lịch đăng: Đăng ngay sau khi duyệt\n")
 	}
-	fmt.Fprintf(&previewBuf, "\n✍️ Caption:\n%s", strings.TrimSpace(prop.Angle))
+	fmt.Fprintf(&previewBuf, "\n✍️ Caption:\n%s", strings.TrimSpace(caption))
 	previewCaption := previewBuf.String()
 
 	isVideo := mediaType == provider.MediaTextToVideo || mediaType == provider.MediaImageToVideo
