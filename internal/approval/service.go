@@ -48,7 +48,7 @@ func (s *Service) SendProposalApproval(ctx context.Context, wf workflow.Workflow
 		return err
 	}
 
-	text := fmt.Sprintf("[Gate 1 — Proposal]\nWorkflow: %s\nRevision: #%d\n\n%s", wf.ID, rev.RevisionNo, strings.TrimSpace(summary))
+	text := fmt.Sprintf("[Gate 1 — Proposal #%d]\n\n%s", rev.RevisionNo, strings.TrimSpace(summary))
 	return s.tg.SendMessage(ctx, text, rows)
 }
 
@@ -58,7 +58,7 @@ func (s *Service) SendFinalPreview(ctx context.Context, wf workflow.Workflow, re
 		return err
 	}
 
-	text := fmt.Sprintf("[Gate 2 — Final Preview]\nWorkflow: %s\nRevision: #%d\n\n%s", wf.ID, rev.RevisionNo, strings.TrimSpace(caption))
+	text := fmt.Sprintf("[Gate 2 — Final Preview #%d]\n\n%s", rev.RevisionNo, strings.TrimSpace(caption))
 	if strings.TrimSpace(mediaPath) == "" {
 		return s.tg.SendMessage(ctx, text, rows)
 	}
@@ -207,7 +207,7 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 
 	reply := fmt.Sprintf("Recorded %s (%s) -> %s", target.Decision, target.Gate, wf.State)
 	_ = s.tg.AnswerCallback(ctx, cb.ID, reply)
-	return s.tg.SendMessage(ctx, fmt.Sprintf("Workflow %s updated: %s", wf.ID, wf.State), nil)
+	return s.tg.SendMessage(ctx, fmt.Sprintf("Updated (%s): %s", target.Gate, wf.State), nil)
 }
 
 func (s *Service) handleCommand(ctx context.Context, msg *telegram.Message) error {
