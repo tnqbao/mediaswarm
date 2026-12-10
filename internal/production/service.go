@@ -238,7 +238,9 @@ func (s *Service) finishGenerationJob(ctx context.Context, workflowID, stableReq
 		return provider.Artifact{}, err
 	}
 
-	_ = s.repo.UpdateGenerationJob(ctx, stableReqID, job.ProviderJobID, "completed", job.MediaURL)
+	if err := s.repo.UpdateGenerationJob(ctx, stableReqID, job.ProviderJobID, "completed", job.MediaURL); err != nil {
+		return provider.Artifact{}, err
+	}
 
 	dest, err := safeArtifactPath(s.dataDir, workflowID, job.ProviderJobID)
 	if err != nil {
