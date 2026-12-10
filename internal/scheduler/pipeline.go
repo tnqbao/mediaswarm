@@ -71,11 +71,6 @@ func (p *Pipeline) Handlers() map[string]TaskHandler {
 	}
 }
 
-func (p *Pipeline) OnApproved(_ context.Context, _, _, _ string) error {
-	// Next-stage task enqueueing is committed atomically inside workflow.ApplyApprovalTx.
-	return nil
-}
-
 func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 	wf, err := p.workflows.GetWorkflow(ctx, t.WorkflowID)
 	if err != nil {
@@ -349,26 +344,12 @@ func (p *Pipeline) handlePublish(ctx context.Context, t task.Task) error {
 	_ = json.Unmarshal([]byte(rawPayload), &payload)
 	isReel := payload.MediaType == provider.MediaTextToVideo || payload.MediaType == provider.MediaImageToVideo
 
-	pub, err := p.publishing.PublishApproved(ctx, publishing.PublishInput{
+	_, err = p.publishing.PublishApproved(ctx, publishing.PublishInput{
 		WorkflowID: t.WorkflowID,
 		RevisionID: finalRevID,
 		IsReel:     isReel,
 	})
-	if err != nil {
-		return err
-	}
-
-	if strings.EqualFold(pub.State, "processing") {
-		_, err = p.queue.Enqueue(ctx, t.WorkflowID, nil, "reconcile", 5, time.Now().UTC().Add(30*time.Second))
-		return err
-	}
-
-	if strings.EqualFold(pub.State, "published") {
-		_, err = p.queue.Enqueue(ctx, t.WorkflowID, nil, "insights", 1, time.Now().UTC().Add(5*time.Minute))
-		return err
-	}
-
-	return nil
+	return err
 }
 
 const maxReconcileChecks = 10
@@ -376,11 +357,6 @@ const maxReconcileChecks = 10
 func (p *Pipeline) handleReconcile(ctx context.Context, t task.Task) error {
 	pub, err := p.publishing.ReconcileByWorkflow(ctx, t.WorkflowID)
 	if err != nil {
-		return err
-	}
-
-	if strings.EqualFold(pub.State, "published") {
-		_, err = p.queue.Enqueue(ctx, t.WorkflowID, nil, "insights", 1, time.Now().UTC().Add(5*time.Minute))
 		return err
 	}
 
@@ -396,7 +372,11 @@ func (p *Pipeline) handleReconcile(ctx context.Context, t task.Task) error {
 			delay = 5 * time.Minute
 		}
 
-		_, err = p.queue.Enqueue(ctx, t.WorkflowID, nil, "reconcile", 5, time.Now().UTC().Add(delay))
+		_, err = p.db.ExecContext(
+			ctx,
+			`UPDATE tasks SET run_after = ? WHERE workflow_id = ? AND type = 'reconcile' AND status = 'queued'`,
+			time.Now().UTC().Add(delay).Format(time.RFC3339), t.WorkflowID,
+		)
 		return err
 	}
 

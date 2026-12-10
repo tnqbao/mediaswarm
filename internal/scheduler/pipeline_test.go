@@ -156,7 +156,6 @@ func TestFullPipelineDailyPlannerToFacebookAndInsights(t *testing.T) {
 	tgClient := telegram.New("bot-tok", 1001, 1001).WithBaseURL(tgSrv.URL)
 	apprSvc := approval.NewService(approval.NewRepository(db.SQL()), wfSvc, compRepo, tgClient, 1001, nil)
 	pipeline := NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, stubIntel{}, prodSvc, apprSvc, pubSvc, queue, []string{rssSrv.URL})
-	apprSvc.WithOnApproved(pipeline.OnApproved)
 
 	planner := NewDailyPlanner(db.SQL(), compRepo, wfSvc, queue, nil)
 	runner := NewRunner(queue, compRepo, pipeline.Handlers(), Config{Workers: 1, LeaseTTL: time.Minute, MaxAttempts: 2}, nil)
