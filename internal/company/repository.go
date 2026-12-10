@@ -3,8 +3,10 @@ package company
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -102,8 +104,74 @@ func (r *Repository) UpdateStatus(ctx context.Context, id, status string) error 
 	return nil
 }
 
+type channelLocaleJSON struct {
+	ContentMode     string   `json:"content_mode,omitempty"`
+	EditorialPrompt string   `json:"editorial_prompt,omitempty"`
+	Tone            string   `json:"tone,omitempty"`
+	Locale          string   `json:"locale,omitempty"`
+	MediaType       string   `json:"media_type,omitempty"`
+	AspectRatio     string   `json:"aspect_ratio,omitempty"`
+	SourceURLs      []string `json:"source_urls,omitempty"`
+}
+
+type channelScheduleJSON struct {
+	Timezone       string   `json:"timezone,omitempty"`
+	PublishingMode string   `json:"publishing_mode,omitempty"`
+	PostingTimes   []string `json:"posting_times,omitempty"`
+}
+
+func encodeChannelConfig(cfg ChannelConfig) (string, string, error) {
+	cfg = cfg.WithDefaults()
+	locBytes, err := json.Marshal(channelLocaleJSON{
+		ContentMode:     cfg.ContentMode,
+		EditorialPrompt: cfg.EditorialPrompt,
+		Tone:            cfg.Tone,
+		Locale:          cfg.Locale,
+		MediaType:       cfg.MediaType,
+		AspectRatio:     cfg.AspectRatio,
+		SourceURLs:      cfg.SourceURLs,
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("marshal locale_config: %w", err)
+	}
+
+	schedBytes, err := json.Marshal(channelScheduleJSON{
+		Timezone:       cfg.Timezone,
+		PublishingMode: cfg.PublishingMode,
+		PostingTimes:   cfg.PostingTimes,
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("marshal schedule_config: %w", err)
+	}
+
+	return string(locBytes), string(schedBytes), nil
+}
+
+func decodeChannelConfig(localeRaw, scheduleRaw string) ChannelConfig {
+	var loc channelLocaleJSON
+	var sched channelScheduleJSON
+	_ = json.Unmarshal([]byte(localeRaw), &loc)
+	_ = json.Unmarshal([]byte(scheduleRaw), &sched)
+
+	return ChannelConfig{
+		ContentMode:     loc.ContentMode,
+		EditorialPrompt: loc.EditorialPrompt,
+		Tone:            loc.Tone,
+		Locale:          loc.Locale,
+		MediaType:       loc.MediaType,
+		AspectRatio:     loc.AspectRatio,
+		SourceURLs:      loc.SourceURLs,
+		Timezone:        sched.Timezone,
+		PublishingMode:  sched.PublishingMode,
+		PostingTimes:    sched.PostingTimes,
+	}.WithDefaults()
+}
+
 func (r *Repository) ListChannels(ctx context.Context) ([]Channel, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id, company_id, key, topic, daily_target, enabled FROM channels ORDER BY key ASC`)
+	rows, err := r.db.QueryContext(
+		ctx,
+		`SELECT id, company_id, key, topic, locale_config, schedule_config, daily_target, enabled FROM channels ORDER BY key ASC`,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("list channels: %w", err)
 	}
@@ -112,15 +180,159 @@ func (r *Repository) ListChannels(ctx context.Context) ([]Channel, error) {
 	var out []Channel
 	for rows.Next() {
 		var ch Channel
+		var localeRaw, schedRaw string
 		var enabled int
-		if err := rows.Scan(&ch.ID, &ch.CompanyID, &ch.Key, &ch.Topic, &ch.DailyTarget, &enabled); err != nil {
+		if err := rows.Scan(&ch.ID, &ch.CompanyID, &ch.Key, &ch.Topic, &localeRaw, &schedRaw, &ch.DailyTarget, &enabled); err != nil {
 			return nil, fmt.Errorf("scan channel: %w", err)
 		}
+
 		ch.Enabled = enabled == 1
+		ch.Config = decodeChannelConfig(localeRaw, schedRaw)
 		out = append(out, ch)
 	}
 
 	return out, rows.Err()
+}
+
+func (r *Repository) GetChannel(ctx context.Context, id string) (Channel, error) {
+	var ch Channel
+	var localeRaw, schedRaw string
+	var enabled int
+
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT id, company_id, key, topic, locale_config, schedule_config, daily_target, enabled FROM channels WHERE id = ?`,
+		id,
+	).Scan(&ch.ID, &ch.CompanyID, &ch.Key, &ch.Topic, &localeRaw, &schedRaw, &ch.DailyTarget, &enabled)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return Channel{}, ErrNotFound
+	}
+
+	if err != nil {
+		return Channel{}, fmt.Errorf("get channel: %w", err)
+	}
+
+	ch.Enabled = enabled == 1
+	ch.Config = decodeChannelConfig(localeRaw, schedRaw)
+	return ch, nil
+}
+
+func (r *Repository) CreateChannel(ctx context.Context, input CreateChannelInput) (Channel, error) {
+	key := strings.TrimSpace(input.Key)
+	if key == "" {
+		return Channel{}, fmt.Errorf("%w: channel key is required", ErrInvalidInput)
+	}
+
+	topic := strings.TrimSpace(input.Topic)
+	if topic == "" {
+		topic = "Editorial channel " + key
+	}
+
+	dailyTarget := input.DailyTarget
+	if dailyTarget <= 0 {
+		dailyTarget = 1
+	}
+
+	cfg := input.Config.WithDefaults()
+	if err := cfg.Validate(); err != nil {
+		return Channel{}, err
+	}
+
+	comp, err := r.GetCompany(ctx)
+	if err != nil {
+		return Channel{}, err
+	}
+
+	locJSON, schedJSON, err := encodeChannelConfig(cfg)
+	if err != nil {
+		return Channel{}, err
+	}
+
+	enabled := 1
+	if input.Enabled != nil && !*input.Enabled {
+		enabled = 0
+	}
+
+	id := uuid.NewString()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	_, err = r.db.ExecContext(
+		ctx,
+		`INSERT INTO channels (id, company_id, key, topic, locale_config, schedule_config, daily_target, enabled, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, comp.ID, key, topic, locJSON, schedJSON, dailyTarget, enabled, now, now,
+	)
+	if err != nil {
+		return Channel{}, fmt.Errorf("create channel: %w", err)
+	}
+
+	return r.GetChannel(ctx, id)
+}
+
+func (r *Repository) UpdateChannel(ctx context.Context, id string, input UpdateChannelInput) (Channel, error) {
+	ch, err := r.GetChannel(ctx, id)
+	if err != nil {
+		return Channel{}, err
+	}
+
+	if input.Topic != nil {
+		topic := strings.TrimSpace(*input.Topic)
+		if topic == "" {
+			return Channel{}, fmt.Errorf("%w: topic cannot be empty", ErrInvalidInput)
+		}
+		ch.Topic = topic
+	}
+
+	if input.DailyTarget != nil {
+		if *input.DailyTarget <= 0 {
+			return Channel{}, fmt.Errorf("%w: daily_target must be positive", ErrInvalidInput)
+		}
+		ch.DailyTarget = *input.DailyTarget
+	}
+
+	if input.Enabled != nil {
+		ch.Enabled = *input.Enabled
+	}
+
+	if input.Config != nil {
+		cfg := input.Config.WithDefaults()
+		if err := cfg.Validate(); err != nil {
+			return Channel{}, err
+		}
+		ch.Config = cfg
+	}
+
+	locJSON, schedJSON, err := encodeChannelConfig(ch.Config)
+	if err != nil {
+		return Channel{}, err
+	}
+
+	enabled := 0
+	if ch.Enabled {
+		enabled = 1
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := r.db.ExecContext(
+		ctx,
+		`UPDATE channels SET topic = ?, locale_config = ?, schedule_config = ?, daily_target = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+		ch.Topic, locJSON, schedJSON, ch.DailyTarget, enabled, now, id,
+	)
+	if err != nil {
+		return Channel{}, fmt.Errorf("update channel: %w", err)
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return Channel{}, fmt.Errorf("update channel rows affected: %w", err)
+	}
+
+	if affected == 0 {
+		return Channel{}, ErrNotFound
+	}
+
+	return r.GetChannel(ctx, id)
 }
 
 func seedDepartments(ctx context.Context, tx *sql.Tx, compID string) error {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tnqbao/mediaswarm/internal/approval"
+	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/production"
 	"github.com/tnqbao/mediaswarm/internal/provider"
 	"github.com/tnqbao/mediaswarm/internal/publishing"
@@ -19,6 +20,7 @@ import (
 
 type Pipeline struct {
 	db         *sql.DB
+	companies  *company.Repository
 	workflows  *workflow.Service
 	research   *research.Service
 	intel      provider.IntelligenceProvider
@@ -31,6 +33,7 @@ type Pipeline struct {
 
 func NewPipeline(
 	db *sql.DB,
+	companies *company.Repository,
 	workflows *workflow.Service,
 	resSvc *research.Service,
 	intel provider.IntelligenceProvider,
@@ -46,6 +49,7 @@ func NewPipeline(
 
 	return &Pipeline{
 		db:         db,
+		companies:  companies,
 		workflows:  workflows,
 		research:   resSvc,
 		intel:      intel,
@@ -87,31 +91,74 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 		return err
 	}
 
-	prompt := fmt.Sprintf(`Return ONLY valid JSON with fields "title", "caption", "image_prompt" for channel %s. Write a short editorial Facebook caption and an English visual prompt.`, wf.ChannelID)
+	ch, err := p.companies.GetChannel(ctx, wf.ChannelID)
+	if err != nil {
+		return fmt.Errorf("load channel for workflow: %w", err)
+	}
+
+	cfg := ch.Config.WithDefaults()
+	var records []provider.SourceRecord
+	var prompt string
+
+	if cfg.ContentMode == company.ContentModeCreative {
+		prompt = buildCreativePrompt(ch, cfg)
+	}
+
+	if cfg.ContentMode != company.ContentModeCreative {
+		feeds := cfg.SourceURLs
+		if len(feeds) == 0 {
+			feeds = p.feedURLs
+		}
+
+		records, err = p.research.FetchSources(ctx, provider.ResearchRequest{
+			FeedURLs: feeds,
+			MaxItems: 5,
+		})
+		if err != nil {
+			return err
+		}
+
+		if len(records) == 0 {
+			return provider.NewError("research", provider.ErrInvalidInput, "no research sources fetched for channel", nil)
+		}
+
+		prompt = buildResearchPrompt(ch, cfg, records)
+	}
+
 	res, err := p.intel.Execute(ctx, provider.AgentRequest{Prompt: prompt})
 	if err != nil {
 		return err
 	}
 
 	var brief struct {
-		Title       string `json:"title"`
-		Caption     string `json:"caption"`
-		ImagePrompt string `json:"image_prompt"`
+		Title       string   `json:"title"`
+		Caption     string   `json:"caption"`
+		ImagePrompt string   `json:"image_prompt"`
+		SourceRefs  []string `json:"source_refs"`
 	}
 	if err := json.Unmarshal([]byte(res.Text), &brief); err != nil {
 		return provider.NewError("antigravity", provider.ErrUpstreamChanged, "invalid proposal JSON from agent", err)
 	}
 
-	propRev, err := p.research.Run(ctx, wf.ID, provider.ResearchRequest{
-		FeedURLs: p.feedURLs,
-		MaxItems: 3,
-	}, research.Proposal{
-		ChannelID: wf.ChannelID,
-		Topic:     brief.Title,
-		Angle:     brief.Caption,
-		Format:    "photo",
-		Locale:    "vi-VN",
-		Rationale: brief.ImagePrompt,
+	sourceURLs, err := resolveProposalSources(cfg.ContentMode, records, brief.SourceRefs)
+	if err != nil {
+		return err
+	}
+
+	format := "photo"
+	if cfg.MediaType == string(provider.MediaTextToVideo) || cfg.MediaType == string(provider.MediaImageToVideo) {
+		format = "reel"
+	}
+
+	propRev, err := p.research.CreateProposal(ctx, wf.ID, records, research.Proposal{
+		ChannelID:   wf.ChannelID,
+		ContentMode: cfg.ContentMode,
+		Topic:       brief.Title,
+		Angle:       brief.Caption,
+		Format:      format,
+		Locale:      cfg.Locale,
+		SourceURLs:  sourceURLs,
+		Rationale:   brief.ImagePrompt,
 	})
 	if err != nil {
 		return err
@@ -126,9 +173,67 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 	return p.approvals.SendProposalApproval(ctx, wf, propRev, summary)
 }
 
+func buildCreativePrompt(ch company.Channel, cfg company.ChannelConfig) string {
+	return fmt.Sprintf(
+		`Return ONLY valid JSON with fields "title", "caption", "image_prompt". Channel topic: %s. Tone: %s. Locale: %s. Instructions: %s. Write original fictional/creative content without citing external news sources.`,
+		ch.Topic, cfg.Tone, cfg.Locale, cfg.EditorialPrompt,
+	)
+}
+
+func buildResearchPrompt(ch company.Channel, cfg company.ChannelConfig, records []provider.SourceRecord) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `Return ONLY valid JSON with fields "title", "caption", "image_prompt", "source_refs". Channel topic: %s. Tone: %s. Locale: %s. Instructions: %s. Base the post strictly on these verified sources and include only matching URLs in "source_refs":`, ch.Topic, cfg.Tone, cfg.Locale, cfg.EditorialPrompt)
+	for _, rec := range records {
+		fmt.Fprintf(&b, "\n- %s | %s", rec.Title, rec.CanonicalURL)
+	}
+
+	return b.String()
+}
+
+func resolveProposalSources(contentMode string, records []provider.SourceRecord, refs []string) ([]string, error) {
+	if contentMode == company.ContentModeCreative {
+		return nil, nil
+	}
+
+	allowed := make(map[string]struct{}, len(records))
+	allURLs := make([]string, 0, len(records))
+	for _, rec := range records {
+		allowed[rec.CanonicalURL] = struct{}{}
+		allURLs = append(allURLs, rec.CanonicalURL)
+	}
+
+	if len(refs) == 0 {
+		return allURLs, nil
+	}
+
+	validated := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		u := strings.TrimSpace(ref)
+		if _, ok := allowed[u]; !ok {
+			return nil, provider.NewError("antigravity", provider.ErrUpstreamChanged, fmt.Sprintf("agent cited unverified source %q", u), nil)
+		}
+
+		validated = append(validated, u)
+	}
+
+	return validated, nil
+}
+
 func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
+	wf, err := p.workflows.GetWorkflow(ctx, t.WorkflowID)
+	if err != nil {
+		return err
+	}
+
+	ch, err := p.companies.GetChannel(ctx, wf.ChannelID)
+	if err != nil {
+		return fmt.Errorf("load channel for production: %w", err)
+	}
+
+	cfg := ch.Config.WithDefaults()
+
 	var propRevID, rawPayload string
-	err := p.db.QueryRowContext(
+	err = p.db.QueryRowContext(
 		ctx,
 		`SELECT id, payload_json FROM content_revisions WHERE workflow_id = ? AND kind = 'proposal' ORDER BY revision_no DESC LIMIT 1`,
 		t.WorkflowID,
@@ -138,28 +243,38 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 	}
 
 	var prop struct {
-		Topic      string   `json:"topic"`
-		Angle      string   `json:"angle"`
-		Locale     string   `json:"locale"`
-		Rationale  string   `json:"rationale"`
-		SourceRefs []string `json:"source_refs"`
+		ContentMode string   `json:"content_mode"`
+		Topic       string   `json:"topic"`
+		Angle       string   `json:"angle"`
+		Locale      string   `json:"locale"`
+		Rationale   string   `json:"rationale"`
+		SourceURLs  []string `json:"source_urls"`
 	}
 	if err := json.Unmarshal([]byte(rawPayload), &prop); err != nil {
 		return fmt.Errorf("parse proposal revision: %w", err)
 	}
 
-	if len(prop.SourceRefs) == 0 {
-		prop.SourceRefs = p.feedURLs
+	contentMode := prop.ContentMode
+	if contentMode == "" {
+		contentMode = cfg.ContentMode
 	}
 
+	locale := prop.Locale
+	if locale == "" {
+		locale = cfg.Locale
+	}
+
+	mediaType := provider.MediaType(cfg.MediaType)
 	finalRev, qc, err := p.production.ProduceAndReview(ctx, t.WorkflowID, production.ContentBrief{
 		ProposalRevisionID: propRevID,
+		ContentMode:        contentMode,
 		Title:              prop.Topic,
 		Caption:            prop.Angle,
-		Locale:             prop.Locale,
-		MediaType:          provider.MediaImage,
+		Locale:             locale,
+		MediaType:          mediaType,
+		AspectRatio:        cfg.AspectRatio,
 		Prompt:             prop.Rationale,
-		SourceRefs:         prop.SourceRefs,
+		SourceRefs:         prop.SourceURLs,
 	})
 	if err != nil {
 		return err
@@ -172,8 +287,9 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 	var artPath string
 	_ = p.db.QueryRowContext(ctx, `SELECT storage_key FROM artifacts WHERE revision_id = ? ORDER BY created_at DESC LIMIT 1`, finalRev.ID).Scan(&artPath)
 
-	wf, _ := p.workflows.GetWorkflow(ctx, t.WorkflowID)
-	return p.approvals.SendFinalPreview(ctx, wf, finalRev, artPath, false, prop.Angle)
+	isVideo := mediaType == provider.MediaTextToVideo || mediaType == provider.MediaImageToVideo
+	wf, _ = p.workflows.GetWorkflow(ctx, t.WorkflowID)
+	return p.approvals.SendFinalPreview(ctx, wf, finalRev, artPath, isVideo, prop.Angle)
 }
 
 func (p *Pipeline) handlePublish(ctx context.Context, t task.Task) error {

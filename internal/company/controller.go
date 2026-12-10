@@ -20,6 +20,8 @@ func (ctrl *Controller) RegisterRoutes(api *gin.RouterGroup) {
 	api.POST("/company/pause", ctrl.pauseCompany)
 	api.POST("/company/resume", ctrl.resumeCompany)
 	api.GET("/channels", ctrl.listChannels)
+	api.POST("/channels", ctrl.createChannel)
+	api.PATCH("/channels/:id", ctrl.updateChannel)
 }
 
 func (ctrl *Controller) getCompany(c *gin.Context) {
@@ -69,4 +71,51 @@ func (ctrl *Controller) listChannels(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"channels": channels})
+}
+
+func (ctrl *Controller) createChannel(c *gin.Context) {
+	var input CreateChannelInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request payload"})
+		return
+	}
+
+	ch, err := ctrl.repo.CreateChannel(c.Request.Context(), input)
+	if errors.Is(err, ErrInvalidInput) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create channel"})
+		return
+	}
+
+	c.JSON(http.StatusCreated, ch)
+}
+
+func (ctrl *Controller) updateChannel(c *gin.Context) {
+	var input UpdateChannelInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request payload"})
+		return
+	}
+
+	ch, err := ctrl.repo.UpdateChannel(c.Request.Context(), c.Param("id"), input)
+	if errors.Is(err, ErrNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+		return
+	}
+
+	if errors.Is(err, ErrInvalidInput) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update channel"})
+		return
+	}
+
+	c.JSON(http.StatusOK, ch)
 }

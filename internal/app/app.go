@@ -117,7 +117,7 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		apprSvc = approval.NewService(approval.NewRepository(db.SQL()), wfSvc, compRepo, tgClient, cfg.TelegramOwner, logger)
 	}
 
-	pipeline := scheduler.NewPipeline(db.SQL(), wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil)
+	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil)
 	if apprSvc != nil {
 		apprSvc.WithOnApproved(pipeline.OnApproved)
 		go apprSvc.RunPoller(ctx)
