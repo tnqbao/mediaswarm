@@ -143,9 +143,37 @@ func (r *Repository) ConsumeCallbackAction(ctx context.Context, opaqueID, actor 
 	return target, nil
 }
 
+// PeekCallbackAction checks whether an unexpired, unconsumed callback exists for actor without consuming it.
+func (r *Repository) PeekCallbackAction(ctx context.Context, opaqueID, actor string) (CallbackTarget, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	var rawTarget string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT approval_target FROM callback_actions WHERE opaque_id = ? AND allowed_actor = ? AND consumed_at IS NULL AND expires_at > ?`,
+		opaqueID, actor, now,
+	).Scan(&rawTarget)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CallbackTarget{}, ErrCallbackUnavailable
+	}
+	if err != nil {
+		return CallbackTarget{}, fmt.Errorf("peek callback action: %w", err)
+	}
+
+	var target CallbackTarget
+	if err := json.Unmarshal([]byte(rawTarget), &target); err != nil {
+		return CallbackTarget{}, fmt.Errorf("unmarshal callback target: %w", err)
+	}
+	return target, nil
+}
+
 // ConsumeAndApprove atomically consumes the callback action, records the workflow approval,
 // and enqueues the next pipeline stage inside a single SQLite transaction.
 func (r *Repository) ConsumeAndApprove(ctx context.Context, opaqueID, actor string) (CallbackTarget, workflow.Workflow, error) {
+	return r.ConsumeAndApproveWithReason(ctx, opaqueID, actor, "")
+}
+
+// ConsumeAndApproveWithReason is like ConsumeAndApprove, persisting optional owner revision feedback.
+func (r *Repository) ConsumeAndApproveWithReason(ctx context.Context, opaqueID, actor, reason string) (CallbackTarget, workflow.Workflow, error) {
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -189,7 +217,12 @@ func (r *Repository) ConsumeAndApprove(ctx context.Context, opaqueID, actor stri
 		return CallbackTarget{}, workflow.Workflow{}, fmt.Errorf("unmarshal callback target: %w", err)
 	}
 
-	nextState, err := resolveGateNextState(target.Gate, target.Decision)
+	effectiveDecision := target.Decision
+	if effectiveDecision == "feedback" {
+		effectiveDecision = "revise"
+	}
+
+	nextState, err := resolveGateNextState(target.Gate, effectiveDecision)
 	if err != nil {
 		return CallbackTarget{}, workflow.Workflow{}, err
 	}
@@ -198,8 +231,9 @@ func (r *Repository) ConsumeAndApprove(ctx context.Context, opaqueID, actor stri
 		Gate:       target.Gate,
 		RevisionID: target.RevisionID,
 		Digest:     target.Digest,
-		Decision:   target.Decision,
+		Decision:   effectiveDecision,
 		OperatorID: actor,
+		Reason:     reason,
 	}, nextState)
 	if err != nil {
 		return target, workflow.Workflow{}, err
