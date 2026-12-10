@@ -22,13 +22,14 @@ const callbackTTL = 48 * time.Hour
 type ApprovalHook func(ctx context.Context, gate, workflowID, revisionID string) error
 
 type Service struct {
-	repo       *Repository
-	workflows  *workflow.Service
-	companies  *company.Repository
-	tg         *telegram.Client
-	ownerID    int64
-	logger     *slog.Logger
-	onApproved ApprovalHook
+	repo        *Repository
+	workflows   *workflow.Service
+	companies   *company.Repository
+	tg          *telegram.Client
+	ownerID     int64
+	logger      *slog.Logger
+	onApproved  ApprovalHook
+	dailyReport func(ctx context.Context) (string, error)
 }
 
 func NewService(repo *Repository, workflows *workflow.Service, companies *company.Repository, tg *telegram.Client, ownerID int64, logger *slog.Logger) *Service {
@@ -48,6 +49,11 @@ func NewService(repo *Repository, workflows *workflow.Service, companies *compan
 
 func (s *Service) WithOnApproved(hook ApprovalHook) *Service {
 	s.onApproved = hook
+	return s
+}
+
+func (s *Service) WithDailyReportProvider(fn func(ctx context.Context) (string, error)) *Service {
+	s.dailyReport = fn
 	return s
 }
 
@@ -247,6 +253,8 @@ func (s *Service) dispatchCommand(ctx context.Context, cmd string) error {
 		return s.replyPending(ctx)
 	case "/channels":
 		return s.replyChannels(ctx)
+	case "/today", "/report":
+		return s.replyDailyReport(ctx)
 	case "/pause":
 		return s.updateCompanyStatus(ctx, "paused")
 	case "/resume":
@@ -266,10 +274,24 @@ func mainMenuButtons() [][]telegram.InlineButton {
 			{Text: "Channels", CallbackData: "cmd:channels"},
 		},
 		{
+			{Text: "Today Report", CallbackData: "cmd:today"},
 			{Text: "Resume", CallbackData: "cmd:resume"},
 			{Text: "Pause", CallbackData: "cmd:pause"},
 		},
 	}
+}
+
+func (s *Service) replyDailyReport(ctx context.Context) error {
+	if s.dailyReport == nil {
+		return s.tg.SendMessage(ctx, "Daily reporting service is not configured.", nil)
+	}
+
+	text, err := s.dailyReport(ctx)
+	if err != nil {
+		return s.tg.SendMessage(ctx, "Failed to build daily report.", nil)
+	}
+
+	return s.tg.SendMessage(ctx, text, mainMenuButtons())
 }
 
 func (s *Service) replyStatus(ctx context.Context) error {
