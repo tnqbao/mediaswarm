@@ -27,6 +27,7 @@ import (
 	"github.com/tnqbao/mediaswarm/internal/provider/news"
 	"github.com/tnqbao/mediaswarm/internal/provider/telegram"
 	"github.com/tnqbao/mediaswarm/internal/publishing"
+	"github.com/tnqbao/mediaswarm/internal/reporting"
 	"github.com/tnqbao/mediaswarm/internal/research"
 	"github.com/tnqbao/mediaswarm/internal/scheduler"
 	"github.com/tnqbao/mediaswarm/internal/server"
@@ -143,9 +144,21 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		apprSvc = approval.NewService(approval.NewRepository(db.SQL()), wfSvc, compRepo, tgClient, cfg.TelegramOwner, logger)
 	}
 
+	repSvc := reporting.NewService(db.SQL(), compRepo)
 	var bgWG sync.WaitGroup
 	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil).WithAgents(agentRepo).WithBudgets(budgetRepo)
 	if apprSvc != nil {
+		apprSvc.WithDailyReportProvider(func(rctx context.Context) (string, error) {
+			rep, rerr := repSvc.BuildDailyReport(rctx, reporting.ReportTypeDailySummary, "", "")
+			if rerr != nil {
+				return "", rerr
+			}
+			saved, serr := repSvc.PersistSnapshot(rctx, rep)
+			if serr == nil {
+				rep = saved
+			}
+			return reporting.FormatTelegramSummary(rep), nil
+		})
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -177,8 +190,9 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	opsCtrl := ops.NewController(db.SQL(), compRepo, checkers...)
 	agentCtrl := agent.NewController(agentRepo, compRepo)
 	budgetCtrl := budget.NewController(budgetRepo)
+	repCtrl := reporting.NewController(repSvc)
 
-	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl, agentCtrl, budgetCtrl)
+	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl, agentCtrl, budgetCtrl, repCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
 	serveErr := srv.Start(ctx)
 
