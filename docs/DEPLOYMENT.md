@@ -26,7 +26,7 @@ MediaSwarm runs as a single Go binary backed by SQLite with no Python runtime, R
 ## 3. Running with systemd (Recommended on VPS)
 
 ```bash
-go build -trimpath -ldflags="-s -w" -o /usr/local/bin/mediaswarm ./cmd/mediaswarm
+go build -trimpath -ldflags="-s -w" -o /usr/local/bin/mswarm ./cmd/mswarm
 sudo cp deploy/mediaswarm.service /etc/systemd/system/mediaswarm.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now mediaswarm
@@ -50,7 +50,7 @@ Note: Because `agy` and Chromium sessions live on the host or mounted volume, mo
 - Live Provider Probes (owner Bearer token required): `GET http://127.0.0.1:8080/api/v1/health/providers`
 - Operations Overview (owner Bearer token required): `GET http://127.0.0.1:8080/api/v1/ops/overview`
 - Embedded Admin & Health Web UI: `http://127.0.0.1:8080/`
-- CLI diagnostics: `mediaswarm doctor`
+- CLI diagnostics: `mswarm doctor`
 
 ## 6. Online Backup & Restore
 
@@ -58,14 +58,14 @@ MediaSwarm uses SQLite `VACUUM INTO` to take a crash-consistent snapshot without
 
 ```bash
 # Create an online backup archive
-mediaswarm backup /var/backups/mediaswarm/backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz
+mswarm backup /var/backups/mediaswarm/backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gz
 
 # Verify archive integrity without modifying disk (dry-run)
-mediaswarm restore /var/backups/mediaswarm/backup.tar.gz --verify
+mswarm restore /var/backups/mediaswarm/backup.tar.gz --verify
 
 # Restore into MEDIASWARM_DATA_DIR (stop the service before restoring in-place)
 sudo systemctl stop mediaswarm
-mediaswarm restore /var/backups/mediaswarm/backup.tar.gz
+mswarm restore /var/backups/mediaswarm/backup.tar.gz
 sudo systemctl start mediaswarm
 ```
 

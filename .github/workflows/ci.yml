@@ -25,4 +25,4 @@ jobs:
           go test -race ./...
 
       - name: Build binary
-        run: go build ./cmd/mediaswarm
+        run: go build ./cmd/mswarm

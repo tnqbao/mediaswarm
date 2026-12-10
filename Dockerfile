@@ -8,7 +8,7 @@ RUN go mod download
 COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -trimpath -ldflags="-s -w" -o mediaswarm ./cmd/mediaswarm
+    go build -trimpath -ldflags="-s -w" -o mswarm ./cmd/mswarm
 
 FROM alpine:3.21
 
@@ -18,12 +18,12 @@ RUN apk add --no-cache ca-certificates tzdata ffmpeg && \
 
 WORKDIR /app
 
-COPY --from=builder /build/mediaswarm /usr/local/bin/mediaswarm
+COPY --from=builder /build/mswarm /usr/local/bin/mswarm
 
 USER app
 
 VOLUME ["/var/lib/mediaswarm"]
 EXPOSE 8080
 
-ENTRYPOINT ["mediaswarm"]
+ENTRYPOINT ["mswarm"]
 CMD ["serve"]
