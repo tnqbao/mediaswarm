@@ -108,6 +108,7 @@ type Execution struct {
 	Model         string `json:"model,omitempty"`
 	Effort        string `json:"effort,omitempty"`
 	PromptVersion string `json:"prompt_version,omitempty"`
+	InputHash     string `json:"input_hash,omitempty"`
 	Status        string `json:"status"`
 	DurationMS    int64  `json:"duration_ms"`
 	ErrorClass    string `json:"error_class,omitempty"`

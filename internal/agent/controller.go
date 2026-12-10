@@ -23,6 +23,9 @@ func (ctrl *Controller) RegisterRoutes(api *gin.RouterGroup) {
 	api.POST("/agents", ctrl.createAgent)
 	api.PATCH("/agents/:id", ctrl.updateAgent)
 	api.GET("/agents/executions", ctrl.listExecutions)
+	api.GET("/prompts/:key", ctrl.listPromptVersions)
+	api.POST("/prompts/:key/versions", ctrl.createPromptVersion)
+	api.POST("/prompts/:key/activate", ctrl.activatePromptVersion)
 }
 
 func (ctrl *Controller) listDepartments(c *gin.Context) {
@@ -103,4 +106,59 @@ func (ctrl *Controller) listExecutions(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"executions": execs})
+}
+
+func (ctrl *Controller) listPromptVersions(c *gin.Context) {
+	versions, err := ctrl.repo.ListPromptVersions(c.Request.Context(), c.Param("key"))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list prompt versions"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"versions": versions})
+}
+
+func (ctrl *Controller) createPromptVersion(c *gin.Context) {
+	var body struct {
+		Template      string `json:"template"`
+		SchemaVersion string `json:"schema_version"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request payload"})
+		return
+	}
+
+	pv, err := ctrl.repo.CreatePromptVersion(c.Request.Context(), c.Param("key"), body.Template, body.SchemaVersion, "owner")
+	if errors.Is(err, ErrInvalidConfig) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create prompt version"})
+		return
+	}
+
+	c.JSON(http.StatusCreated, pv)
+}
+
+func (ctrl *Controller) activatePromptVersion(c *gin.Context) {
+	var body struct {
+		Version int `json:"version"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil || body.Version < 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid version number is required"})
+		return
+	}
+
+	err := ctrl.repo.ActivatePromptVersion(c.Request.Context(), c.Param("key"), body.Version)
+	if errors.Is(err, ErrNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "prompt version not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to activate prompt version"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"key": c.Param("key"), "active_version": body.Version})
 }
