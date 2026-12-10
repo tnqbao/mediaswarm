@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tnqbao/mediaswarm/internal/agent"
+	"github.com/tnqbao/mediaswarm/internal/analytics"
 	"github.com/tnqbao/mediaswarm/internal/approval"
 	"github.com/tnqbao/mediaswarm/internal/budget"
 	"github.com/tnqbao/mediaswarm/internal/company"
@@ -191,8 +192,10 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	agentCtrl := agent.NewController(agentRepo, compRepo)
 	budgetCtrl := budget.NewController(budgetRepo)
 	repCtrl := reporting.NewController(repSvc)
+	analyticsSvc := analytics.NewService(db.SQL(), compRepo, agentRepo, budgetRepo, agyClient)
+	analyticsCtrl := analytics.NewController(analyticsSvc)
 
-	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl, agentCtrl, budgetCtrl, repCtrl)
+	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl, agentCtrl, budgetCtrl, repCtrl, analyticsCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
 	serveErr := srv.Start(ctx)
 
