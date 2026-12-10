@@ -363,11 +363,7 @@ func (p *Pipeline) handleReconcile(ctx context.Context, t task.Task) error {
 		var count int
 		_ = p.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM tasks WHERE workflow_id = ? AND type = 'reconcile'`, t.WorkflowID).Scan(&count)
 		if count >= maxReconcileChecks {
-			wf, wfErr := p.workflows.GetWorkflow(ctx, t.WorkflowID)
-			if wfErr == nil && wf.State == workflow.StatePublishing {
-				_, _ = p.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StatePublishUnknown)
-			}
-			return nil
+			return p.publishing.MarkPublicationUnknownByWorkflow(ctx, t.WorkflowID)
 		}
 
 		delay := 30 * time.Second * time.Duration(1<<min(count, 4))

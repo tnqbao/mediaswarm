@@ -70,8 +70,16 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 	}
 
 	if wf.NextActionAt != nil && strings.TrimSpace(*wf.NextActionAt) != "" {
-		if schedAt, err := time.Parse(time.RFC3339, *wf.NextActionAt); err == nil && schedAt.After(time.Now().UTC()) {
+		schedAt, err := time.Parse(time.RFC3339, strings.TrimSpace(*wf.NextActionAt))
+		if err != nil {
+			return Publication{}, fmt.Errorf("%w: malformed workflow schedule timestamp", ErrIncompleteManifest)
+		}
+		now := time.Now().UTC()
+		if schedAt.After(now) {
 			return Publication{}, ErrScheduledInFuture
+		}
+		if now.Sub(schedAt) > 2*time.Hour {
+			return Publication{}, ErrScheduleExpired
 		}
 	}
 
@@ -137,6 +145,20 @@ func (s *Service) ReconcileByWorkflow(ctx context.Context, workflowID string) (P
 	}
 
 	return s.ReconcilePublication(ctx, pub.ID)
+}
+
+func (s *Service) MarkPublicationUnknownByWorkflow(ctx context.Context, workflowID string) error {
+	pub, err := s.repo.GetPublicationByWorkflow(ctx, workflowID)
+	if err != nil {
+		return err
+	}
+
+	wf, err := s.workflows.GetWorkflow(ctx, workflowID)
+	if err != nil {
+		return err
+	}
+
+	return s.repo.CompletePublicationAtomic(ctx, wf, pub.ID, "", "unknown", pub.RemoteID, pub.Permalink, "unknown")
 }
 
 func (s *Service) CollectInsightsByWorkflow(ctx context.Context, workflowID string) ([]InsightRecord, error) {

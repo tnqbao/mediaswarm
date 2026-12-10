@@ -29,6 +29,7 @@ var (
 	ErrIncompleteManifest = errors.New("approved revision manifest is missing mandatory fields")
 	ErrPublishBlocked     = errors.New("publishing blocked: company paused or channel disabled")
 	ErrScheduledInFuture  = errors.New("publication is scheduled for a future time")
+	ErrScheduleExpired    = errors.New("publication schedule expired; explicit rescheduling required")
 )
 
 type Repository struct {
