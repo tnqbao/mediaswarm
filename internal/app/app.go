@@ -124,7 +124,6 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 
 	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil)
 	if apprSvc != nil {
-		apprSvc.WithOnApproved(pipeline.OnApproved)
 		go apprSvc.RunPoller(ctx)
 	}
 

@@ -190,18 +190,21 @@ func (s *Service) ReconcilePublication(ctx context.Context, publicationID string
 		return Publication{}, err
 	}
 
-	if err := s.repo.UpdatePublicationResult(ctx, pub.ID, "", receipt.Status, receipt.RemoteID, receipt.Permalink, receipt.Status); err != nil {
+	wf, err := s.workflows.GetWorkflow(ctx, pub.WorkflowID)
+	if err != nil {
 		return Publication{}, err
 	}
 
-	if receipt.Status == "published" {
-		wf, wfErr := s.workflows.GetWorkflow(ctx, pub.WorkflowID)
-		if wfErr == nil && (wf.State == workflow.StatePublishing || wf.State == workflow.StatePublishUnknown) {
-			_, _ = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StatePublished)
-		}
+	status := receipt.Status
+	if status == "" {
+		status = "processing"
 	}
 
-	pub.State = receipt.Status
+	if err := s.repo.CompletePublicationAtomic(ctx, wf, pub.ID, "", status, receipt.RemoteID, receipt.Permalink, status); err != nil {
+		return Publication{}, err
+	}
+
+	pub.State = status
 	pub.Permalink = receipt.Permalink
 	return pub, nil
 }

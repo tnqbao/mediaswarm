@@ -351,24 +351,22 @@ func (r *Repository) BeginPublicationAtomic(ctx context.Context, wf workflow.Wor
 		return Publication{}, "", workflow.Workflow{}, fmt.Errorf("insert publication attempt: %w", err)
 	}
 
-	res, err := tx.ExecContext(
-		ctx,
-		`UPDATE workflows SET state = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?`,
-		string(workflow.StatePublishing), now, wf.ID, wf.Version,
-	)
+	if wf.State == workflow.StateFinalApproved {
+		wf, err = workflow.TransitionTx(ctx, tx, wf.ID, wf.Version, workflow.StateScheduled)
+		if err != nil {
+			return Publication{}, "", workflow.Workflow{}, fmt.Errorf("transition workflow to SCHEDULED: %w", err)
+		}
+	}
+
+	wf, err = workflow.TransitionTx(ctx, tx, wf.ID, wf.Version, workflow.StatePublishing)
 	if err != nil {
 		return Publication{}, "", workflow.Workflow{}, fmt.Errorf("transition workflow to PUBLISHING: %w", err)
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		return Publication{}, "", workflow.Workflow{}, workflow.ErrConflict
 	}
 
 	if err := tx.Commit(); err != nil {
 		return Publication{}, "", workflow.Workflow{}, fmt.Errorf("commit atomic publication intent: %w", err)
 	}
 
-	wf.State = workflow.StatePublishing
-	wf.Version++
 	return Publication{
 		ID:              pubID,
 		WorkflowID:      wf.ID,
@@ -437,23 +435,19 @@ func (r *Repository) CompletePublicationAtomic(ctx context.Context, wf workflow.
 	}
 
 	if nextWFState != "" && wf.ID != "" && wf.State != nextWFState {
-		if _, err := tx.ExecContext(
-			ctx,
-			`UPDATE workflows SET state = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?`,
-			string(nextWFState), nowStr, wf.ID, wf.Version,
-		); err != nil {
-			return fmt.Errorf("update workflow state to %s: %w", nextWFState, err)
+		if _, err := workflow.TransitionTx(ctx, tx, wf.ID, wf.Version, nextWFState); err != nil {
+			return fmt.Errorf("transition workflow to %s: %w", nextWFState, err)
 		}
 	}
 
 	if state == "processing" && wf.ID != "" {
-		if err := enqueueDedupTaskTx(ctx, tx, wf.ID, "reconcile", 5, now.Add(30*time.Second), nowStr); err != nil {
+		if err := enqueueDedupTaskTx(ctx, tx, wf.ID, "reconcile", 5, now.Add(30*time.Second), nowStr, false); err != nil {
 			return err
 		}
 	}
 
 	if state == "published" && wf.ID != "" {
-		if err := enqueueDedupTaskTx(ctx, tx, wf.ID, "insights", 1, now.Add(5*time.Minute), nowStr); err != nil {
+		if err := enqueueDedupTaskTx(ctx, tx, wf.ID, "insights", 1, now.Add(5*time.Minute), nowStr, true); err != nil {
 			return err
 		}
 	}
@@ -461,13 +455,14 @@ func (r *Repository) CompletePublicationAtomic(ctx context.Context, wf workflow.
 	return tx.Commit()
 }
 
-func enqueueDedupTaskTx(ctx context.Context, tx *sql.Tx, workflowID, taskType string, priority int, runAfter time.Time, nowStr string) error {
+func enqueueDedupTaskTx(ctx context.Context, tx *sql.Tx, workflowID, taskType string, priority int, runAfter time.Time, nowStr string, blockIfRunning bool) error {
+	query := `SELECT COUNT(1) FROM tasks WHERE workflow_id = ? AND type = ? AND status = 'queued'`
+	if blockIfRunning {
+		query = `SELECT COUNT(1) FROM tasks WHERE workflow_id = ? AND type = ? AND status IN ('queued', 'running')`
+	}
+
 	var existing int
-	if err := tx.QueryRowContext(
-		ctx,
-		`SELECT COUNT(1) FROM tasks WHERE workflow_id = ? AND type = ? AND status IN ('queued', 'running')`,
-		workflowID, taskType,
-	).Scan(&existing); err != nil {
+	if err := tx.QueryRowContext(ctx, query, workflowID, taskType).Scan(&existing); err != nil {
 		return fmt.Errorf("check duplicate %s task: %w", taskType, err)
 	}
 

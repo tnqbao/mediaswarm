@@ -296,6 +296,12 @@ func (r *Repository) ListEvents(ctx context.Context, afterSeq int64, limit int) 
 	return out, rows.Err()
 }
 
+// TransitionTx validates and applies a workflow state transition with optimistic concurrency
+// and appends the corresponding journal event inside the caller-managed transaction.
+func TransitionTx(ctx context.Context, tx *sql.Tx, workflowID string, expectedVersion int, to State) (Workflow, error) {
+	return transitionTx(ctx, tx, workflowID, expectedVersion, to)
+}
+
 func transitionTx(ctx context.Context, tx *sql.Tx, workflowID string, expectedVersion int, to State) (Workflow, error) {
 	var wf Workflow
 	var stateStr string
