@@ -46,9 +46,11 @@ func (s *Service) CreateProposal(ctx context.Context, workflowID string, records
 		return workflow.Revision{}, err
 	}
 
-	wf, err = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StateResearching)
-	if err != nil {
-		return workflow.Revision{}, err
+	if wf.State != workflow.StateResearching {
+		wf, err = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StateResearching)
+		if err != nil {
+			return workflow.Revision{}, err
+		}
 	}
 
 	for _, rec := range records {

@@ -214,26 +214,39 @@ func ApplyApprovalTx(ctx context.Context, tx *sql.Tx, workflowID string, input A
 		return Workflow{}, err
 	}
 
-	if input.Decision == "approve" {
-		if err := enqueueNextStageTx(ctx, tx, workflowID, input.Gate, now); err != nil {
+	if input.Decision == "approve" || input.Decision == "revise" {
+		if err := enqueueNextStageTx(ctx, tx, workflowID, input.Gate, input.Decision, now); err != nil {
 			return Workflow{}, err
 		}
 	}
 
+	// Invalidate any remaining unconsumed callback buttons for this workflow revision.
+	_, _ = tx.ExecContext(
+		ctx,
+		`UPDATE callback_actions SET consumed_at = ? WHERE consumed_at IS NULL AND approval_target LIKE ?`,
+		now, "%"+input.RevisionID+"%",
+	)
+
 	return wf, nil
 }
 
-func enqueueNextStageTx(ctx context.Context, tx *sql.Tx, workflowID, gate, now string) error {
+func enqueueNextStageTx(ctx context.Context, tx *sql.Tx, workflowID, gate, decision, now string) error {
 	var stage string
 	var priority int
 
-	switch gate {
-	case "gate1":
+	switch {
+	case gate == "gate1" && decision == "approve":
 		stage = "produce"
 		priority = 8
-	case "gate2":
+	case gate == "gate2" && decision == "approve":
 		stage = "publish"
 		priority = 10
+	case gate == "gate1" && decision == "revise":
+		stage = "research"
+		priority = 6
+	case gate == "gate2" && decision == "revise":
+		stage = "produce"
+		priority = 9
 	default:
 		return nil
 	}
