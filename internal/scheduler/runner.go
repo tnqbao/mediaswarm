@@ -102,11 +102,13 @@ func (r *Runner) RunOnce(ctx context.Context, workerID string) (bool, error) {
 		return false, err
 	}
 
+	var claimed *task.Task
 	if comp.Status != "running" {
-		return false, nil
+		claimed, err = r.queue.ClaimByType(ctx, workerID, r.cfg.LeaseTTL, "reconcile")
 	}
-
-	claimed, err := r.queue.Claim(ctx, workerID, r.cfg.LeaseTTL)
+	if comp.Status == "running" {
+		claimed, err = r.queue.Claim(ctx, workerID, r.cfg.LeaseTTL)
+	}
 	if err != nil || claimed == nil {
 		return false, err
 	}

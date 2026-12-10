@@ -65,6 +65,14 @@ func (q *Queue) Enqueue(ctx context.Context, workflowID string, agentID *string,
 }
 
 func (q *Queue) Claim(ctx context.Context, owner string, leaseTTL time.Duration) (*Task, error) {
+	return q.claimFiltered(ctx, owner, leaseTTL, "")
+}
+
+func (q *Queue) ClaimByType(ctx context.Context, owner string, leaseTTL time.Duration, taskType string) (*Task, error) {
+	return q.claimFiltered(ctx, owner, leaseTTL, taskType)
+}
+
+func (q *Queue) claimFiltered(ctx context.Context, owner string, leaseTTL time.Duration, taskType string) (*Task, error) {
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339)
 	leaseUntil := now.Add(leaseTTL).Format(time.RFC3339)
@@ -76,15 +84,28 @@ func (q *Queue) Claim(ctx context.Context, owner string, leaseTTL time.Duration)
 	defer func() { _ = tx.Rollback() }()
 
 	var t Task
-	err = tx.QueryRowContext(
-		ctx,
-		`SELECT id, workflow_id, agent_id, type, status, priority, attempts, run_after
-		 FROM tasks
-		 WHERE status = ? AND run_after <= ?
-		 ORDER BY priority DESC, run_after ASC
-		 LIMIT 1`,
-		StatusQueued, nowStr,
-	).Scan(&t.ID, &t.WorkflowID, &t.AgentID, &t.Type, &t.Status, &t.Priority, &t.Attempts, &t.RunAfter)
+	if taskType != "" {
+		err = tx.QueryRowContext(
+			ctx,
+			`SELECT id, workflow_id, agent_id, type, status, priority, attempts, run_after
+			 FROM tasks
+			 WHERE status = ? AND type = ? AND run_after <= ?
+			 ORDER BY priority DESC, run_after ASC
+			 LIMIT 1`,
+			StatusQueued, taskType, nowStr,
+		).Scan(&t.ID, &t.WorkflowID, &t.AgentID, &t.Type, &t.Status, &t.Priority, &t.Attempts, &t.RunAfter)
+	}
+	if taskType == "" {
+		err = tx.QueryRowContext(
+			ctx,
+			`SELECT id, workflow_id, agent_id, type, status, priority, attempts, run_after
+			 FROM tasks
+			 WHERE status = ? AND run_after <= ?
+			 ORDER BY priority DESC, run_after ASC
+			 LIMIT 1`,
+			StatusQueued, nowStr,
+		).Scan(&t.ID, &t.WorkflowID, &t.AgentID, &t.Type, &t.Status, &t.Priority, &t.Attempts, &t.RunAfter)
+	}
 
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

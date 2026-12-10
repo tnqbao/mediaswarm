@@ -330,6 +330,8 @@ func (p *Pipeline) handlePublish(ctx context.Context, t task.Task) error {
 	return nil
 }
 
+const maxReconcileChecks = 10
+
 func (p *Pipeline) handleReconcile(ctx context.Context, t task.Task) error {
 	pub, err := p.publishing.ReconcileByWorkflow(ctx, t.WorkflowID)
 	if err != nil {
@@ -338,6 +340,26 @@ func (p *Pipeline) handleReconcile(ctx context.Context, t task.Task) error {
 
 	if strings.EqualFold(pub.State, "published") {
 		_, err = p.queue.Enqueue(ctx, t.WorkflowID, nil, "insights", 1, time.Now().UTC().Add(5*time.Minute))
+		return err
+	}
+
+	if strings.EqualFold(pub.State, "processing") {
+		var count int
+		_ = p.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM tasks WHERE workflow_id = ? AND type = 'reconcile'`, t.WorkflowID).Scan(&count)
+		if count >= maxReconcileChecks {
+			wf, wfErr := p.workflows.GetWorkflow(ctx, t.WorkflowID)
+			if wfErr == nil && wf.State == workflow.StatePublishing {
+				_, _ = p.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StatePublishUnknown)
+			}
+			return nil
+		}
+
+		delay := 30 * time.Second * time.Duration(1<<min(count, 4))
+		if delay > 5*time.Minute {
+			delay = 5 * time.Minute
+		}
+
+		_, err = p.queue.Enqueue(ctx, t.WorkflowID, nil, "reconcile", 5, time.Now().UTC().Add(delay))
 		return err
 	}
 
