@@ -17,6 +17,7 @@ import (
 	"github.com/tnqbao/mediaswarm/internal/database"
 	"github.com/tnqbao/mediaswarm/internal/media/ffmpeg"
 	"github.com/tnqbao/mediaswarm/internal/production"
+	"github.com/tnqbao/mediaswarm/internal/provider/antigravity"
 	"github.com/tnqbao/mediaswarm/internal/provider/facebook"
 	"github.com/tnqbao/mediaswarm/internal/provider/muse"
 	"github.com/tnqbao/mediaswarm/internal/provider/news"
@@ -98,8 +99,9 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	}
 	defer museDriver.Shutdown()
 
-	_ = research.NewService(research.NewRepository(db.SQL()), wfSvc, news.New())
-	_ = production.NewService(
+	agyClient := antigravity.New(cfg.AgyBin, 2*time.Minute)
+	resSvc := research.NewService(research.NewRepository(db.SQL()), wfSvc, news.New())
+	prodSvc := production.NewService(
 		production.NewRepository(db.SQL()),
 		wfSvc,
 		muse.New(museDriver, nil),
@@ -110,7 +112,11 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	taskQueue := task.NewQueue(db.SQL())
 	schedRunner := scheduler.NewRunner(taskQueue, compRepo, map[string]scheduler.TaskHandler{
 		"reconcile": func(runCtx context.Context, t task.Task) error {
-			_, err := pubSvc.ReconcilePublication(runCtx, t.WorkflowID)
+			_, err := pubSvc.ReconcileByWorkflow(runCtx, t.WorkflowID)
+			return err
+		},
+		"insights": func(runCtx context.Context, t task.Task) error {
+			_, err := pubSvc.CollectInsightsByWorkflow(runCtx, t.WorkflowID)
 			return err
 		},
 	}, scheduler.Config{
@@ -118,6 +124,11 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		MaxAttempts: cfg.MaxStageAttempts,
 	}, logger)
 	go schedRunner.Start(ctx)
+
+	planner := scheduler.NewDailyPlanner(db.SQL(), compRepo, wfSvc, taskQueue, logger)
+	go planner.Start(ctx, 5*time.Minute)
+
+	logger.Info("runtime providers initialized", "agy_configured", agyClient != nil, "research_ready", resSvc != nil, "production_ready", prodSvc != nil)
 
 	if cfg.TelegramBotToken != "" && cfg.TelegramMode == "polling" && cfg.TelegramOwner != 0 {
 		tgClient := telegram.New(cfg.TelegramBotToken, cfg.TelegramOwner, cfg.TelegramChatID)

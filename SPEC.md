@@ -42,7 +42,7 @@ The product is not a generic chatbot, a mock multi-agent simulator, or a social 
 | Real Muse | Required in Phase 1; native Go gateway adapted from the relevant `muse2api` design |
 | Facebook | Real Page connection, image publishing and Reels publishing in Phase 1 |
 | Telegram | Real bot, notifications and both approval gates in Phase 1 |
-| Research | Real authorized Douyin research plus credible international news sources in Phase 1 |
+| Research | International news (RSS) and operator-supplied references (Douyin temporarily disabled in Phase 1) |
 | Packaging | One repository; single application container preferred; no standalone Python muse2api service |
 | Persistence | SQLite and local persistent media storage |
 | Infrastructure | Modular monolith; no Kubernetes, Redis, RabbitMQ or mandatory external database |
