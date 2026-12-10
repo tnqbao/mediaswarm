@@ -74,7 +74,7 @@ func (s *Service) SendProposalApproval(ctx context.Context, wf workflow.Workflow
 		return err
 	}
 
-	text := fmt.Sprintf("[Gate 1 — Proposal #%d]\n\n%s", rev.RevisionNo, strings.TrimSpace(summary))
+	text := fmt.Sprintf("💡 ĐỀ XUẤT Ý TƯỞNG (Lần #%d)\n\n%s", rev.RevisionNo, strings.TrimSpace(summary))
 	return s.tg.SendMessage(ctx, text, rows)
 }
 
@@ -93,7 +93,7 @@ func (s *Service) SendFinalPreview(ctx context.Context, wf workflow.Workflow, re
 		return err
 	}
 
-	text := fmt.Sprintf("[Gate 2 — Final Preview #%d]\n\n%s", rev.RevisionNo, strings.TrimSpace(caption))
+	text := fmt.Sprintf("🎬 DUYỆT BẢN HOÀN CHỈNH (Lần #%d)\n\n%s", rev.RevisionNo, strings.TrimSpace(caption))
 	if isVideo {
 		return s.tg.SendVideo(ctx, trimmedPath, text, rows)
 	}
@@ -174,32 +174,54 @@ func (s *Service) createGateButtons(ctx context.Context, workflowID, gate string
 	actor := formatOwnerActor(s.ownerID)
 	expires := time.Now().UTC().Add(callbackTTL)
 
-	decisions := []struct {
+	type btnSpec struct {
 		key   string
 		label string
-	}{
-		{"approve", "Approve"},
-		{"revise", "Revise"},
-		{"reject", "Reject"},
 	}
 
-	row := make([]telegram.InlineButton, 0, len(decisions))
-	for _, d := range decisions {
-		opaqueID := "cb_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-		target := CallbackTarget{
-			WorkflowID: workflowID,
-			Gate:       gate,
-			RevisionID: rev.ID,
-			Digest:     rev.Digest,
-			Decision:   d.key,
+	var specRows [][]btnSpec
+	if gate == "gate1" {
+		specRows = [][]btnSpec{
+			{
+				{key: "approve", label: "✅ Duyệt"},
+				{key: "revise", label: "✏️ Sửa lại"},
+			},
+			{
+				{key: "new_topic", label: "🔍 Kiếm nội dung khác"},
+				{key: "reject", label: "❌ Bỏ qua"},
+			},
 		}
-		if err := s.repo.SaveCallbackAction(ctx, opaqueID, target, actor, expires); err != nil {
-			return nil, err
+	} else {
+		specRows = [][]btnSpec{
+			{
+				{key: "approve", label: "🚀 Đăng bài"},
+				{key: "revise", label: "🔄 Tạo lại"},
+				{key: "reject", label: "❌ Hủy"},
+			},
 		}
-		row = append(row, telegram.InlineButton{Text: d.label, CallbackData: opaqueID})
 	}
 
-	return [][]telegram.InlineButton{row}, nil
+	rows := make([][]telegram.InlineButton, 0, len(specRows))
+	for _, specRow := range specRows {
+		row := make([]telegram.InlineButton, 0, len(specRow))
+		for _, d := range specRow {
+			opaqueID := "cb_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+			target := CallbackTarget{
+				WorkflowID: workflowID,
+				Gate:       gate,
+				RevisionID: rev.ID,
+				Digest:     rev.Digest,
+				Decision:   d.key,
+			}
+			if err := s.repo.SaveCallbackAction(ctx, opaqueID, target, actor, expires); err != nil {
+				return nil, err
+			}
+			row = append(row, telegram.InlineButton{Text: d.label, CallbackData: opaqueID})
+		}
+		rows = append(rows, row)
+	}
+
+	return rows, nil
 }
 
 func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery) error {
@@ -220,15 +242,15 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 	actor := formatOwnerActor(cb.From.ID)
 	target, wf, err := s.repo.ConsumeAndApprove(ctx, data, actor)
 	if errors.Is(err, ErrCallbackUnavailable) {
-		_ = s.tg.AnswerCallback(ctx, cb.ID, "Action expired or already processed")
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Nút này đã được xử lý hoặc hết hạn")
 		return nil
 	}
 	if errors.Is(err, workflow.ErrDigestMismatch) || errors.Is(err, workflow.ErrInvalidTransition) || errors.Is(err, workflow.ErrNotFound) || errors.Is(err, workflow.ErrConflict) {
-		_ = s.tg.AnswerCallback(ctx, cb.ID, "Approval rejected: workflow state changed")
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Không thể xử lý: trạng thái bài viết đã thay đổi")
 		return nil
 	}
 	if err != nil {
-		_ = s.tg.AnswerCallback(ctx, cb.ID, "Internal error")
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Có lỗi hệ thống")
 		return err
 	}
 
@@ -238,11 +260,49 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 		}
 	}
 
-	reply := fmt.Sprintf("Recorded %s (%s) -> %s", target.Decision, target.Gate, wf.State)
-	_ = s.tg.AnswerCallback(ctx, cb.ID, reply)
+	chLabel := ""
+	if ch, chErr := s.companies.GetChannel(ctx, wf.ChannelID); chErr == nil {
+		chLabel = channelLabel(ch)
+	}
+
+	toast, msg := formatApprovalFeedback(target.Gate, target.Decision, chLabel)
+	_ = s.tg.AnswerCallback(ctx, cb.ID, toast)
 	// Confirmation delivery is best-effort after the approval is durably committed.
-	_ = s.tg.SendMessage(ctx, fmt.Sprintf("Updated (%s): %s", target.Gate, wf.State), nil)
+	_ = s.tg.SendMessage(ctx, msg, nil)
 	return nil
+}
+
+func formatApprovalFeedback(gate, decision, channelName string) (toast, message string) {
+	chSuffix := ""
+	if strings.TrimSpace(channelName) != "" {
+		chSuffix = fmt.Sprintf(" cho kênh %s", channelName)
+	}
+
+	if gate == "gate1" {
+		switch decision {
+		case "approve":
+			return "Đã duyệt ý tưởng", fmt.Sprintf("✅ Đã duyệt ý tưởng%s — Hệ thống đang tạo nội dung & hình ảnh và sẽ gửi bản hoàn chỉnh để bạn duyệt.", chSuffix)
+		case "revise":
+			return "Đang sửa lại ý tưởng", fmt.Sprintf("✏️ Đã yêu cầu sửa lại ý tưởng%s — AI sẽ viết lại tốt hơn và gửi lại ngay.", chSuffix)
+		case "new_topic":
+			return "Đang tìm nội dung khác", fmt.Sprintf("🔍 Đang tìm chủ đề hoàn toàn khác%s — AI sẽ bỏ qua bài cũ và đề xuất ý tưởng mới.", chSuffix)
+		case "reject":
+			return "Đã bỏ qua ý tưởng", fmt.Sprintf("❌ Đã bỏ qua ý tưởng này%s.", chSuffix)
+		}
+	}
+
+	if gate == "gate2" {
+		switch decision {
+		case "approve":
+			return "Đã duyệt đăng bài", fmt.Sprintf("🚀 Đã duyệt đăng bài%s — Hệ thống đang tiến hành đăng lên Facebook.", chSuffix)
+		case "revise":
+			return "Đang tạo lại bản cuối", fmt.Sprintf("🔄 Đã yêu cầu tạo lại bản hoàn chỉnh%s — Hệ thống sẽ sản xuất lại và gửi duyệt.", chSuffix)
+		case "reject":
+			return "Đã hủy bài viết", fmt.Sprintf("❌ Đã hủy bài viết này%s (không đăng).", chSuffix)
+		}
+	}
+
+	return "Đã ghi nhận", "✅ Đã cập nhật trạng thái bài viết."
 }
 
 func (s *Service) handleCommand(ctx context.Context, msg *telegram.Message) error {
@@ -360,16 +420,16 @@ func (s *Service) replyPending(ctx context.Context) error {
 	channels, _ := s.companies.ListChannels(ctx)
 	chName := make(map[string]string, len(channels))
 	for _, ch := range channels {
-		chName[ch.ID] = ch.Key
+		chName[ch.ID] = channelLabel(ch)
 	}
 
 	var lines []string
 	for _, wf := range wfs {
 		if wf.State == workflow.StateIdeaReviewPending {
-			lines = append(lines, fmt.Sprintf("• %s — Chờ duyệt ý tưởng (Gate 1)", chName[wf.ChannelID]))
+			lines = append(lines, fmt.Sprintf("• %s — Chờ duyệt ý tưởng", chName[wf.ChannelID]))
 		}
 		if wf.State == workflow.StateFinalReviewPending {
-			lines = append(lines, fmt.Sprintf("• %s — Chờ duyệt bản cuối (Gate 2)", chName[wf.ChannelID]))
+			lines = append(lines, fmt.Sprintf("• %s — Chờ duyệt bản cuối", chName[wf.ChannelID]))
 		}
 	}
 
@@ -383,14 +443,17 @@ func (s *Service) replyPending(ctx context.Context) error {
 func (s *Service) updateCompanyStatus(ctx context.Context, status string) error {
 	comp, err := s.companies.GetCompany(ctx)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "Company not initialized", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Hệ thống chưa được khởi tạo.", nil)
 	}
 
 	if err := s.companies.UpdateStatus(ctx, comp.ID, status); err != nil {
-		return s.tg.SendMessage(ctx, "Failed to update company status", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không cập nhật được trạng thái hệ thống.", nil)
 	}
 
-	return s.tg.SendMessage(ctx, fmt.Sprintf("Company %s is now %s.", comp.Name, status), nil)
+	if status == "running" {
+		return s.tg.SendMessage(ctx, fmt.Sprintf("▶️ %s đã hoạt động trở lại.", comp.Name), nil)
+	}
+	return s.tg.SendMessage(ctx, fmt.Sprintf("⏸ %s đã tạm dừng.", comp.Name), nil)
 }
 
 func formatOwnerActor(ownerID int64) string {
