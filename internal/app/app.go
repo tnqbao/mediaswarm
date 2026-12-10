@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tnqbao/mediaswarm/internal/agent"
 	"github.com/tnqbao/mediaswarm/internal/approval"
 	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/config"
@@ -77,6 +78,16 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		return fmt.Errorf("seed company: %w", err)
 	}
 
+	comp, err := compRepo.GetCompany(ctx)
+	if err != nil {
+		return fmt.Errorf("load company: %w", err)
+	}
+
+	agentRepo := agent.NewRepository(db.SQL())
+	if err := agentRepo.EnsureSeeded(ctx, comp.ID); err != nil {
+		return fmt.Errorf("seed logical agents: %w", err)
+	}
+
 	wfRepo := workflow.NewRepository(db.SQL())
 	wfSvc := workflow.NewService(wfRepo)
 
@@ -124,7 +135,7 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	}
 
 	var bgWG sync.WaitGroup
-	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil)
+	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil).WithAgents(agentRepo)
 	if apprSvc != nil {
 		bgWG.Add(1)
 		go func() {
@@ -155,8 +166,9 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 		checkers = append(checkers, tgClient)
 	}
 	opsCtrl := ops.NewController(db.SQL(), compRepo, checkers...)
+	agentCtrl := agent.NewController(agentRepo, compRepo)
 
-	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl)
+	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl, agentCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
 	serveErr := srv.Start(ctx)
 
