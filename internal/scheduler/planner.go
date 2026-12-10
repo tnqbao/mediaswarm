@@ -3,10 +3,10 @@ package scheduler
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -61,9 +61,14 @@ func (p *DailyPlanner) PlanDate(ctx context.Context, now time.Time) (int, error)
 			continue
 		}
 
-		localDate := p.channelLocalDate(ctx, ch.ID, now)
+		cfg := ch.Config.WithDefaults()
+		localDate, loc := resolveChannelDate(cfg.Timezone, now)
 		runID, err := p.ensureDailyRun(ctx, ch.ID, localDate, ch.DailyTarget, now)
 		if err != nil {
+			return created, err
+		}
+
+		if err := p.recoverMissingResearchTasks(ctx, runID, now); err != nil {
 			return created, err
 		}
 
@@ -76,6 +81,12 @@ func (p *DailyPlanner) PlanDate(ctx context.Context, now time.Time) (int, error)
 			wf, err := p.workflows.CreateWorkflow(ctx, ch.ID, &runID)
 			if err != nil {
 				return created, err
+			}
+
+			if schedAt, ok := computeScheduledSlotUTC(cfg, localDate, loc, i); ok {
+				if err := p.setWorkflowNextActionAt(ctx, wf.ID, schedAt); err != nil {
+					return created, err
+				}
 			}
 
 			if _, err := p.queue.Enqueue(ctx, wf.ID, nil, "research", 5, now); err != nil {
@@ -111,22 +122,75 @@ func (p *DailyPlanner) Start(ctx context.Context, interval time.Duration) {
 	}
 }
 
-func (p *DailyPlanner) channelLocalDate(ctx context.Context, channelID string, now time.Time) string {
-	var schedRaw string
-	_ = p.db.QueryRowContext(ctx, `SELECT schedule_config FROM channels WHERE id = ?`, channelID).Scan(&schedRaw)
-
-	var sched struct {
-		Timezone string `json:"timezone"`
-	}
-	_ = json.Unmarshal([]byte(schedRaw), &sched)
-
-	if sched.Timezone != "" {
-		if loc, err := time.LoadLocation(sched.Timezone); err == nil {
-			return now.In(loc).Format("2006-01-02")
+func resolveChannelDate(tz string, now time.Time) (string, *time.Location) {
+	if strings.TrimSpace(tz) != "" {
+		if loc, err := time.LoadLocation(tz); err == nil {
+			return now.In(loc).Format("2006-01-02"), loc
 		}
 	}
 
-	return now.UTC().Format("2006-01-02")
+	return now.UTC().Format("2006-01-02"), time.UTC
+}
+
+func computeScheduledSlotUTC(cfg company.ChannelConfig, localDate string, loc *time.Location, index int) (time.Time, bool) {
+	if cfg.PublishingMode != company.PublishingModeScheduled || len(cfg.PostingTimes) == 0 {
+		return time.Time{}, false
+	}
+
+	slot := strings.TrimSpace(cfg.PostingTimes[index%len(cfg.PostingTimes)])
+	t, err := time.ParseInLocation("2006-01-02 15:04", localDate+" "+slot, loc)
+	if err != nil {
+		return time.Time{}, false
+	}
+
+	return t.UTC(), true
+}
+
+func (p *DailyPlanner) setWorkflowNextActionAt(ctx context.Context, workflowID string, at time.Time) error {
+	_, err := p.db.ExecContext(
+		ctx,
+		`UPDATE workflows SET next_action_at = ? WHERE id = ?`,
+		at.UTC().Format(time.RFC3339), workflowID,
+	)
+	if err != nil {
+		return fmt.Errorf("set workflow next_action_at: %w", err)
+	}
+
+	return nil
+}
+
+func (p *DailyPlanner) recoverMissingResearchTasks(ctx context.Context, dailyRunID string, now time.Time) error {
+	rows, err := p.db.QueryContext(
+		ctx,
+		`SELECT w.id FROM workflows w
+		 WHERE w.daily_run_id = ? AND w.state = 'PLANNED'
+		 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.workflow_id = w.id AND t.type = 'research')`,
+		dailyRunID,
+	)
+	if err != nil {
+		return fmt.Errorf("query planned workflows missing research task: %w", err)
+	}
+	defer rows.Close()
+
+	var missing []string
+	for rows.Next() {
+		var wfID string
+		if err := rows.Scan(&wfID); err != nil {
+			return fmt.Errorf("scan missing workflow id: %w", err)
+		}
+		missing = append(missing, wfID)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, wfID := range missing {
+		if _, err := p.queue.Enqueue(ctx, wfID, nil, "research", 5, now); err != nil {
+			return fmt.Errorf("recover research task for workflow %s: %w", wfID, err)
+		}
+	}
+
+	return nil
 }
 
 func (p *DailyPlanner) ensureDailyRun(ctx context.Context, channelID, localDate string, target int, now time.Time) (string, error) {

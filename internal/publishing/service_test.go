@@ -80,6 +80,8 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 	fbClient := facebook.New("v27.0").WithBaseURL(srv.URL)
 	svc := NewService(repo, wfSvc, fbClient)
 
+	_, _ = db.SQL().ExecContext(ctx, `UPDATE companies SET status = 'running'`)
+
 	// 1. Connect Page & verify token is encrypted at rest.
 	conn, err := svc.ConnectPage(ctx, ConnectPageInput{
 		ChannelID:      chID,

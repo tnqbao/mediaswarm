@@ -18,13 +18,15 @@ import (
 )
 
 var (
-	ErrNotFound         = errors.New("publishing record not found")
-	ErrAlreadyPublished = errors.New("workflow revision already has a publication record")
-	ErrPageNotConnected = errors.New("no Facebook Page connected for channel")
-	ErrApprovalMismatch = errors.New("revision is not the latest Gate 2 approved revision")
-	ErrArtifactTampered = errors.New("artifact hash does not match approved revision")
-	ErrCaptionMismatch  = errors.New("caption does not match Gate 2 approved revision")
-	ErrWrongPage        = errors.New("destination Page does not match channel connection")
+	ErrNotFound          = errors.New("publishing record not found")
+	ErrAlreadyPublished  = errors.New("workflow revision already has a publication record")
+	ErrPageNotConnected  = errors.New("no Facebook Page connected for channel")
+	ErrApprovalMismatch  = errors.New("revision is not the latest Gate 2 approved revision")
+	ErrArtifactTampered  = errors.New("artifact hash does not match approved revision")
+	ErrCaptionMismatch   = errors.New("caption does not match Gate 2 approved revision")
+	ErrWrongPage         = errors.New("destination Page does not match channel connection")
+	ErrPublishBlocked    = errors.New("publishing blocked: company paused or channel disabled")
+	ErrScheduledInFuture = errors.New("publication is scheduled for a future time")
 )
 
 type Repository struct {
@@ -48,6 +50,29 @@ func NewRepository(db *sql.DB, masterKey []byte) (*Repository, error) {
 	}
 
 	return &Repository{db: db, aead: aead}, nil
+}
+
+func (r *Repository) CheckPublishAllowed(ctx context.Context, channelID string) error {
+	var compStatus string
+	var chEnabled int
+
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT co.status, ch.enabled FROM channels ch JOIN companies co ON co.id = ch.company_id WHERE ch.id = ?`,
+		channelID,
+	).Scan(&compStatus, &chEnabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("check publish allowed: %w", err)
+	}
+
+	if compStatus != "running" || chEnabled != 1 {
+		return ErrPublishBlocked
+	}
+
+	return nil
 }
 
 func (r *Repository) UpsertPageConnection(ctx context.Context, channelID, externalPageID, accessToken string, caps provider.Capabilities) (PageConnection, error) {
