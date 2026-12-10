@@ -155,7 +155,7 @@ func TestFullPipelineDailyPlannerToFacebookAndInsights(t *testing.T) {
 
 	tgClient := telegram.New("bot-tok", 1001, 1001).WithBaseURL(tgSrv.URL)
 	apprSvc := approval.NewService(approval.NewRepository(db.SQL()), wfSvc, compRepo, tgClient, 1001, nil)
-	pipeline := NewPipeline(db.SQL(), wfSvc, resSvc, stubIntel{}, prodSvc, apprSvc, pubSvc, queue, []string{rssSrv.URL})
+	pipeline := NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, stubIntel{}, prodSvc, apprSvc, pubSvc, queue, []string{rssSrv.URL})
 	apprSvc.WithOnApproved(pipeline.OnApproved)
 
 	planner := NewDailyPlanner(db.SQL(), compRepo, wfSvc, queue, nil)
@@ -194,5 +194,122 @@ func TestFullPipelineDailyPlannerToFacebookAndInsights(t *testing.T) {
 	wfs, _ := wfSvc.ListWorkflows(ctx, 10)
 	if len(wfs) != 1 || wfs[0].State != workflow.StatePublished {
 		t.Fatalf("expected 1 PUBLISHED workflow, got %+v", wfs)
+	}
+}
+
+type funcIntel func(ctx context.Context, req provider.AgentRequest) (provider.AgentResult, error)
+
+func (f funcIntel) Health(_ context.Context) (provider.ProviderHealth, error) {
+	return provider.ProviderHealth{Provider: "antigravity", Readiness: provider.ReadinessReady}, nil
+}
+
+func (f funcIntel) Execute(ctx context.Context, req provider.AgentRequest) (provider.AgentResult, error) {
+	return f(ctx, req)
+}
+
+func TestCreativeModeSkipsRSSAndResearchRejectsUnverifiedSource(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := database.Open(filepath.Join(tmp, "modes.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.MigrateUp(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	compRepo := company.NewRepository(db.SQL())
+	_ = compRepo.EnsureSeeded(ctx, "news-ch")
+	channels, _ := compRepo.ListChannels(ctx)
+	newsCh := channels[0]
+
+	rssHits := 0
+	rssSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		rssHits++
+		_, _ = w.Write([]byte(`<rss version="2.0"><channel><title>Wire</title><item><title>Real Story</title><link>https://example.com/real</link></item></channel></rss>`))
+	}))
+	defer rssSrv.Close()
+
+	creativeCh, err := compRepo.CreateChannel(ctx, company.CreateChannelInput{
+		Key:   "creative-ch",
+		Topic: "Original midnight fiction",
+		Config: company.ChannelConfig{
+			ContentMode: company.ContentModeCreative,
+			Locale:      "vi-VN",
+			MediaType:   "text_to_image",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create creative channel: %v", err)
+	}
+
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{G: 200, A: 255})
+	_ = png.Encode(&pngBuf, img)
+	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBuf.Bytes())
+	}))
+	defer mediaSrv.Close()
+
+	wfSvc := workflow.NewService(workflow.NewRepository(db.SQL()))
+	queue := task.NewQueue(db.SQL())
+	resSvc := research.NewService(research.NewRepository(db.SQL()), wfSvc, news.New())
+	muURL, _ := url.Parse(mediaSrv.URL)
+	prodSvc := production.NewService(production.NewRepository(db.SQL()), wfSvc, muse.New(stubMuseDriver{mediaURL: mediaSrv.URL + "/c.png"}, []string{muURL.Hostname()}), ffmpeg.New("ffmpeg", "ffprobe"), tmp)
+
+	// 1. Creative channel must skip RSS and pass QC with no source_refs.
+	creativeIntel := funcIntel(func(_ context.Context, req provider.AgentRequest) (provider.AgentResult, error) {
+		if !strings.Contains(req.Prompt, "Original midnight fiction") {
+			t.Fatalf("expected channel topic in creative prompt, got: %s", req.Prompt)
+		}
+		return provider.AgentResult{Text: `{"title":"Đêm mưa","caption":"Một câu chuyện ngắn.","image_prompt":"Rainy street at night"}`}, nil
+	})
+	creativePipe := NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, creativeIntel, prodSvc, nil, nil, queue, []string{rssSrv.URL})
+	cwf, _ := wfSvc.CreateWorkflow(ctx, creativeCh.ID, nil)
+	if err := creativePipe.handleResearch(ctx, task.Task{WorkflowID: cwf.ID}); err != nil {
+		t.Fatalf("creative handleResearch: %v", err)
+	}
+	if rssHits != 0 {
+		t.Fatalf("expected 0 RSS hits in creative mode, got %d", rssHits)
+	}
+
+	cwf, _ = wfSvc.GetWorkflow(ctx, cwf.ID)
+	var propID, propDigest string
+	_ = db.SQL().QueryRowContext(ctx, `SELECT id, digest FROM content_revisions WHERE workflow_id = ? AND kind = 'proposal'`, cwf.ID).Scan(&propID, &propDigest)
+	if _, err := wfSvc.RecordApproval(ctx, cwf.ID, workflow.ApprovalInput{
+		RevisionID: propID,
+		Digest:     propDigest,
+		Gate:       "gate1",
+		Decision:   "approve",
+		OperatorID: "owner",
+	}); err != nil {
+		t.Fatalf("approve creative gate1: %v", err)
+	}
+	if err := creativePipe.handleProduce(ctx, task.Task{WorkflowID: cwf.ID}); err != nil {
+		t.Fatalf("creative handleProduce: %v", err)
+	}
+	cwf, _ = wfSvc.GetWorkflow(ctx, cwf.ID)
+	if cwf.State != workflow.StateFinalReviewPending {
+		t.Fatalf("expected creative workflow in FINAL_REVIEW_PENDING after QC, got %s", cwf.State)
+	}
+
+	// 2. Research channel must fetch RSS first and reject unverified source_refs.
+	hallucinatingIntel := funcIntel(func(_ context.Context, req provider.AgentRequest) (provider.AgentResult, error) {
+		if !strings.Contains(req.Prompt, "https://example.com/real") {
+			t.Fatalf("expected fetched RSS URL in research prompt, got: %s", req.Prompt)
+		}
+		return provider.AgentResult{Text: `{"title":"Fake","caption":"Fake","image_prompt":"Art","source_refs":["https://fake.example/not-fetched"]}`}, nil
+	})
+	researchPipe := NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, hallucinatingIntel, prodSvc, nil, nil, queue, []string{rssSrv.URL})
+	rwf, _ := wfSvc.CreateWorkflow(ctx, newsCh.ID, nil)
+	if err := researchPipe.handleResearch(ctx, task.Task{WorkflowID: rwf.ID}); err == nil {
+		t.Fatal("expected research handleResearch to reject unverified source_ref")
+	}
+	if rssHits != 1 {
+		t.Fatalf("expected 1 RSS fetch in research mode, got %d", rssHits)
 	}
 }

@@ -11,6 +11,7 @@ import (
 
 type Proposal struct {
 	ChannelID         string   `json:"channel_id"`
+	ContentMode       string   `json:"content_mode,omitempty"`
 	Topic             string   `json:"topic"`
 	Angle             string   `json:"angle"`
 	Format            string   `json:"format"`
@@ -30,7 +31,16 @@ func NewService(repo *Repository, workflows *workflow.Service, rp provider.Resea
 	return &Service{repo: repo, workflows: workflows, provider: rp}
 }
 
-func (s *Service) Run(ctx context.Context, workflowID string, req provider.ResearchRequest, proposal Proposal) (workflow.Revision, error) {
+func (s *Service) FetchSources(ctx context.Context, req provider.ResearchRequest) ([]provider.SourceRecord, error) {
+	records, err := s.provider.Search(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("research search: %w", err)
+	}
+
+	return records, nil
+}
+
+func (s *Service) CreateProposal(ctx context.Context, workflowID string, records []provider.SourceRecord, proposal Proposal) (workflow.Revision, error) {
 	wf, err := s.workflows.GetWorkflow(ctx, workflowID)
 	if err != nil {
 		return workflow.Revision{}, err
@@ -41,17 +51,10 @@ func (s *Service) Run(ctx context.Context, workflowID string, req provider.Resea
 		return workflow.Revision{}, err
 	}
 
-	records, err := s.provider.Search(ctx, req)
-	if err != nil {
-		return workflow.Revision{}, fmt.Errorf("research search: %w", err)
-	}
-
 	for _, rec := range records {
 		if err := s.repo.PersistWorkflowSource(ctx, workflowID, rec); err != nil {
 			return workflow.Revision{}, err
 		}
-
-		proposal.SourceURLs = append(proposal.SourceURLs, rec.CanonicalURL)
 	}
 
 	payload, err := json.Marshal(proposal)
@@ -69,4 +72,17 @@ func (s *Service) Run(ctx context.Context, workflowID string, req provider.Resea
 	}
 
 	return rev, nil
+}
+
+func (s *Service) Run(ctx context.Context, workflowID string, req provider.ResearchRequest, proposal Proposal) (workflow.Revision, error) {
+	records, err := s.FetchSources(ctx, req)
+	if err != nil {
+		return workflow.Revision{}, err
+	}
+
+	for _, rec := range records {
+		proposal.SourceURLs = append(proposal.SourceURLs, rec.CanonicalURL)
+	}
+
+	return s.CreateProposal(ctx, workflowID, records, proposal)
 }

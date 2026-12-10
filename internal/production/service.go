@@ -19,10 +19,12 @@ import (
 
 type ContentBrief struct {
 	ProposalRevisionID string             `json:"proposal_revision_id"`
+	ContentMode        string             `json:"content_mode,omitempty"`
 	Title              string             `json:"title"`
 	Caption            string             `json:"caption"`
 	Locale             string             `json:"locale"`
 	MediaType          provider.MediaType `json:"media_type"`
+	AspectRatio        string             `json:"aspect_ratio,omitempty"`
 	Prompt             string             `json:"prompt"`
 	SourceRefs         []string           `json:"source_refs"`
 	Disclosures        string             `json:"disclosures"`
@@ -95,6 +97,7 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 		ClientRequestID: stableReqID,
 		Type:            brief.MediaType,
 		Prompt:          brief.Prompt,
+		AspectRatio:     brief.AspectRatio,
 		Locale:          brief.Locale,
 	})
 	if err != nil {
@@ -159,7 +162,7 @@ func (s *Service) runDeterministicQC(ctx context.Context, revisionID string, bri
 		issues = append(issues, "locale is required")
 	}
 
-	if len(brief.SourceRefs) == 0 {
+	if brief.ContentMode != "creative" && len(brief.SourceRefs) == 0 {
 		issues = append(issues, "at least one source reference is required")
 	}
 
