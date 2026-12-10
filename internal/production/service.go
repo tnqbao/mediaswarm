@@ -11,6 +11,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,8 @@ type ContentBrief struct {
 	Caption            string             `json:"caption"`
 	Locale             string             `json:"locale"`
 	MediaType          provider.MediaType `json:"media_type"`
+	MediaOrigin        string             `json:"media_origin,omitempty"`
+	SourceImageURL     string             `json:"source_image_url,omitempty"`
 	AspectRatio        string             `json:"aspect_ratio,omitempty"`
 	Prompt             string             `json:"prompt"`
 	SourceRefs         []string           `json:"source_refs"`
@@ -52,6 +55,7 @@ type Service struct {
 	dataDir      string
 	pollInterval time.Duration
 	pollTimeout  time.Duration
+	sourceHTTP   *http.Client
 }
 
 func NewService(repo *Repository, workflows *workflow.Service, media provider.MediaProvider, processor *ffmpeg.Processor, dataDir string) *Service {
@@ -75,6 +79,11 @@ func (s *Service) WithPolling(interval, timeout time.Duration) *Service {
 		s.pollTimeout = timeout
 	}
 
+	return s
+}
+
+func (s *Service) WithSourceHTTPClient(client *http.Client) *Service {
+	s.sourceHTTP = client
 	return s
 }
 
@@ -118,10 +127,24 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 		revAttempt = finalCount + 1
 	}
 
-	stableReqID := fmt.Sprintf("gen:%s:%s:rev%d:%s", wf.ID, brief.ProposalRevisionID, revAttempt, brief.MediaType)
-	artifact, err := s.executeOrResumeGeneration(ctx, wf.ID, brief, revAttempt, stableReqID)
-	if err != nil {
-		return workflow.Revision{}, QualityReport{}, err
+	var artifact provider.Artifact
+	usedSourceImage := false
+	if brief.ContentMode != "creative" && brief.MediaType == provider.MediaImage && len(brief.SourceRefs) > 0 && revAttempt == 1 {
+		if srcArt, srcImgURL, srcErr := s.fetchSourceImage(ctx, wf.ID, revAttempt, brief.SourceRefs); srcErr == nil {
+			artifact = srcArt
+			brief.MediaOrigin = "source_image"
+			brief.SourceImageURL = srcImgURL
+			usedSourceImage = true
+		}
+	}
+
+	if !usedSourceImage {
+		stableReqID := fmt.Sprintf("gen:%s:%s:rev%d:%s", wf.ID, brief.ProposalRevisionID, revAttempt, brief.MediaType)
+		artifact, err = s.executeOrResumeGeneration(ctx, wf.ID, brief, revAttempt, stableReqID)
+		if err != nil {
+			return workflow.Revision{}, QualityReport{}, err
+		}
+		brief.MediaOrigin = "muse"
 	}
 
 	brief.ArtifactSHA256 = artifact.SHA256
