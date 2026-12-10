@@ -124,3 +124,23 @@ func TestExecute_PassesModelAndEffortFlags(t *testing.T) {
 		t.Fatalf("unexpected agy args: %q", joined)
 	}
 }
+
+func TestQuota_ParsesUsageEnvelope(t *testing.T) {
+	client := New("agy", 5*time.Second).WithRunner(func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		if len(args) != 2 || args[0] != "usage" || args[1] != "--json" {
+			t.Fatalf("unexpected args: %v", args)
+		}
+		return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.73,"reset_time":"2026-12-16T04:00:13Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.92,"reset_time":"2026-12-10T12:28:00Z"}]}]}}}`), nil, nil
+	})
+
+	snap, err := client.Quota(context.Background())
+	if err != nil {
+		t.Fatalf("Quota failed: %v", err)
+	}
+	if len(snap.Groups) != 1 || len(snap.Groups[0].Buckets) != 2 {
+		t.Fatalf("unexpected quota snapshot: %+v", snap)
+	}
+	if snap.Groups[0].Buckets[0].RemainingFraction != 0.73 {
+		t.Fatalf("expected 0.73 remaining fraction, got %v", snap.Groups[0].Buckets[0].RemainingFraction)
+	}
+}
