@@ -1,0 +1,23 @@
+[Unit]
+Description=MediaSwarm Single-Owner AI Media Operating System
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mediaswarm
+Group=mediaswarm
+EnvironmentFile=/etc/mediaswarm/env
+ExecStart=/usr/local/bin/mediaswarm serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/mediaswarm
+
+[Install]
+WantedBy=multi-user.target
