@@ -110,16 +110,20 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	)
 
 	taskQueue := task.NewQueue(db.SQL())
-	schedRunner := scheduler.NewRunner(taskQueue, compRepo, map[string]scheduler.TaskHandler{
-		"reconcile": func(runCtx context.Context, t task.Task) error {
-			_, err := pubSvc.ReconcileByWorkflow(runCtx, t.WorkflowID)
-			return err
-		},
-		"insights": func(runCtx context.Context, t task.Task) error {
-			_, err := pubSvc.CollectInsightsByWorkflow(runCtx, t.WorkflowID)
-			return err
-		},
-	}, scheduler.Config{
+
+	var apprSvc *approval.Service
+	if cfg.TelegramBotToken != "" && cfg.TelegramMode == "polling" && cfg.TelegramOwner != 0 {
+		tgClient := telegram.New(cfg.TelegramBotToken, cfg.TelegramOwner, cfg.TelegramChatID)
+		apprSvc = approval.NewService(approval.NewRepository(db.SQL()), wfSvc, compRepo, tgClient, cfg.TelegramOwner, logger)
+	}
+
+	pipeline := scheduler.NewPipeline(db.SQL(), wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil)
+	if apprSvc != nil {
+		apprSvc.WithOnApproved(pipeline.OnApproved)
+		go apprSvc.RunPoller(ctx)
+	}
+
+	schedRunner := scheduler.NewRunner(taskQueue, compRepo, pipeline.Handlers(), scheduler.Config{
 		Workers:     cfg.MuseConcurrency,
 		MaxAttempts: cfg.MaxStageAttempts,
 	}, logger)
@@ -127,14 +131,6 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 
 	planner := scheduler.NewDailyPlanner(db.SQL(), compRepo, wfSvc, taskQueue, logger)
 	go planner.Start(ctx, 5*time.Minute)
-
-	logger.Info("runtime providers initialized", "agy_configured", agyClient != nil, "research_ready", resSvc != nil, "production_ready", prodSvc != nil)
-
-	if cfg.TelegramBotToken != "" && cfg.TelegramMode == "polling" && cfg.TelegramOwner != 0 {
-		tgClient := telegram.New(cfg.TelegramBotToken, cfg.TelegramOwner, cfg.TelegramChatID)
-		apprSvc := approval.NewService(approval.NewRepository(db.SQL()), wfSvc, compRepo, tgClient, cfg.TelegramOwner, logger)
-		go apprSvc.RunPoller(ctx)
-	}
 
 	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
