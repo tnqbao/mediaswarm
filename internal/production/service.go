@@ -3,6 +3,7 @@ package production
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
@@ -19,6 +20,7 @@ import (
 
 type ContentBrief struct {
 	ProposalRevisionID string             `json:"proposal_revision_id"`
+	RevisionAttempt    int                `json:"revision_attempt,omitempty"`
 	ContentMode        string             `json:"content_mode,omitempty"`
 	ExternalPageID     string             `json:"external_page_id,omitempty"`
 	ArtifactSHA256     string             `json:"artifact_sha256,omitempty"`
@@ -79,45 +81,38 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 		return workflow.Revision{}, QualityReport{}, err
 	}
 
-	if wf.State != workflow.StateIdeaApproved {
-		return workflow.Revision{}, QualityReport{}, fmt.Errorf("workflow must be IDEA_APPROVED before production, got %s", wf.State)
+	switch wf.State {
+	case workflow.StateIdeaApproved:
+		wf, err = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StateCreating)
+		if err != nil {
+			return workflow.Revision{}, QualityReport{}, err
+		}
+		wf, err = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StateProducing)
+		if err != nil {
+			return workflow.Revision{}, QualityReport{}, err
+		}
+	case workflow.StateCreating:
+		wf, err = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StateProducing)
+		if err != nil {
+			return workflow.Revision{}, QualityReport{}, err
+		}
+	case workflow.StateProducing:
+		// Resuming an interrupted production attempt.
+	default:
+		return workflow.Revision{}, QualityReport{}, fmt.Errorf("workflow must be IDEA_APPROVED, CREATING, or PRODUCING before production, got %s", wf.State)
 	}
 
-	wf, err = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StateCreating)
-	if err != nil {
-		return workflow.Revision{}, QualityReport{}, err
+	revAttempt := brief.RevisionAttempt
+	if revAttempt <= 0 {
+		finalCount, countErr := s.repo.CountFinalRevisions(ctx, wf.ID)
+		if countErr != nil {
+			return workflow.Revision{}, QualityReport{}, countErr
+		}
+		revAttempt = finalCount + 1
 	}
 
-	wf, err = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StateProducing)
-	if err != nil {
-		return workflow.Revision{}, QualityReport{}, err
-	}
-
-	stableReqID := fmt.Sprintf("gen:%s:%s:%s", wf.ID, brief.ProposalRevisionID, brief.MediaType)
-	job, err := s.media.Submit(ctx, provider.GenerationRequest{
-		WorkflowID:      wf.ID,
-		RevisionID:      brief.ProposalRevisionID,
-		ClientRequestID: stableReqID,
-		Type:            brief.MediaType,
-		Prompt:          brief.Prompt,
-		AspectRatio:     brief.AspectRatio,
-		Locale:          brief.Locale,
-	})
-	if err != nil {
-		return workflow.Revision{}, QualityReport{}, err
-	}
-
-	job, err = s.awaitCompletion(ctx, job)
-	if err != nil {
-		return workflow.Revision{}, QualityReport{}, err
-	}
-
-	dest, err := safeArtifactPath(s.dataDir, wf.ID, job.ProviderJobID)
-	if err != nil {
-		return workflow.Revision{}, QualityReport{}, err
-	}
-
-	artifact, err := s.media.Download(ctx, job, dest)
+	stableReqID := fmt.Sprintf("gen:%s:%s:rev%d:%s", wf.ID, brief.ProposalRevisionID, revAttempt, brief.MediaType)
+	artifact, err := s.executeOrResumeGeneration(ctx, wf.ID, brief, revAttempt, stableReqID)
 	if err != nil {
 		return workflow.Revision{}, QualityReport{}, err
 	}
@@ -153,6 +148,106 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 	}
 
 	return rev, report, nil
+}
+
+func (s *Service) executeOrResumeGeneration(ctx context.Context, workflowID string, brief ContentBrief, revAttempt int, stableReqID string) (provider.Artifact, error) {
+	existing, err := s.repo.GetGenerationJob(ctx, stableReqID)
+	if err != nil {
+		return provider.Artifact{}, err
+	}
+
+	if existing != nil {
+		if existing.Status == "downloaded" && existing.ArtifactPath != "" {
+			if _, statErr := os.Stat(existing.ArtifactPath); statErr == nil {
+				return provider.Artifact{
+					Path:      existing.ArtifactPath,
+					SHA256:    existing.ArtifactSHA256,
+					MIME:      existing.ArtifactMIME,
+					SizeBytes: existing.ArtifactSize,
+				}, nil
+			}
+		}
+
+		if existing.Status == "unknown" || existing.Status == "submitting" {
+			return provider.Artifact{}, provider.NewError("muse", provider.ErrOutcomeUnknown, "previous generation attempt outcome is unknown; manual reconciliation required", nil)
+		}
+
+		if existing.ProviderJobID != "" && existing.Status != "failed" {
+			job := provider.GenerationJob{
+				ProviderJobID: existing.ProviderJobID,
+				Status:        existing.Status,
+				MediaURL:      existing.MediaURL,
+			}
+			return s.finishGenerationJob(ctx, workflowID, stableReqID, job)
+		}
+	}
+
+	if existing == nil {
+		if err := s.repo.CreateGenerationIntent(ctx, GenerationRecord{
+			ClientRequestID:    stableReqID,
+			WorkflowID:         workflowID,
+			ProposalRevisionID: brief.ProposalRevisionID,
+			RevisionAttempt:    revAttempt,
+			MediaType:          brief.MediaType,
+			Status:             "submitting",
+		}); err != nil {
+			return provider.Artifact{}, err
+		}
+	}
+
+	job, err := s.media.Submit(ctx, provider.GenerationRequest{
+		WorkflowID:      workflowID,
+		RevisionID:      brief.ProposalRevisionID,
+		ClientRequestID: stableReqID,
+		Type:            brief.MediaType,
+		Prompt:          brief.Prompt,
+		AspectRatio:     brief.AspectRatio,
+		Locale:          brief.Locale,
+	})
+	if err != nil {
+		var pErr *provider.ProviderError
+		if errors.As(err, &pErr) && pErr.Class == provider.ErrOutcomeUnknown {
+			_ = s.repo.UpdateGenerationJob(ctx, stableReqID, "", "unknown", "")
+			return provider.Artifact{}, err
+		}
+		_ = s.repo.UpdateGenerationJob(ctx, stableReqID, "", "failed", "")
+		return provider.Artifact{}, err
+	}
+
+	status := job.Status
+	if status == "" {
+		status = "submitted"
+	}
+	if err := s.repo.UpdateGenerationJob(ctx, stableReqID, job.ProviderJobID, status, job.MediaURL); err != nil {
+		return provider.Artifact{}, err
+	}
+
+	return s.finishGenerationJob(ctx, workflowID, stableReqID, job)
+}
+
+func (s *Service) finishGenerationJob(ctx context.Context, workflowID, stableReqID string, job provider.GenerationJob) (provider.Artifact, error) {
+	job, err := s.awaitCompletion(ctx, job)
+	if err != nil {
+		return provider.Artifact{}, err
+	}
+
+	_ = s.repo.UpdateGenerationJob(ctx, stableReqID, job.ProviderJobID, "completed", job.MediaURL)
+
+	dest, err := safeArtifactPath(s.dataDir, workflowID, job.ProviderJobID)
+	if err != nil {
+		return provider.Artifact{}, err
+	}
+
+	artifact, err := s.media.Download(ctx, job, dest)
+	if err != nil {
+		return provider.Artifact{}, err
+	}
+
+	if err := s.repo.MarkGenerationDownloaded(ctx, stableReqID, artifact); err != nil {
+		return provider.Artifact{}, err
+	}
+
+	return artifact, nil
 }
 
 func (s *Service) runDeterministicQC(ctx context.Context, revisionID string, brief ContentBrief, artifact provider.Artifact) QualityReport {
