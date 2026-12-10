@@ -27,6 +27,8 @@ type Company struct {
 }
 
 type ChannelConfig struct {
+	DisplayName     string   `json:"display_name,omitempty"`
+	Platform        string   `json:"platform,omitempty"`
 	ContentMode     string   `json:"content_mode"`
 	EditorialPrompt string   `json:"editorial_prompt,omitempty"`
 	Tone            string   `json:"tone,omitempty"`

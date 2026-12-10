@@ -22,6 +22,7 @@ func (ctrl *Controller) RegisterRoutes(api *gin.RouterGroup) {
 	api.GET("/channels", ctrl.listChannels)
 	api.POST("/channels", ctrl.createChannel)
 	api.PATCH("/channels/:id", ctrl.updateChannel)
+	api.DELETE("/channels/:id", ctrl.deleteChannel)
 }
 
 func (ctrl *Controller) getCompany(c *gin.Context) {
@@ -118,4 +119,18 @@ func (ctrl *Controller) updateChannel(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, ch)
+}
+
+func (ctrl *Controller) deleteChannel(c *gin.Context) {
+	err := ctrl.repo.DeleteChannel(c.Request.Context(), c.Param("id"))
+	if errors.Is(err, ErrNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete channel"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }

@@ -105,6 +105,8 @@ func (r *Repository) UpdateStatus(ctx context.Context, id, status string) error 
 }
 
 type channelLocaleJSON struct {
+	DisplayName     string   `json:"display_name,omitempty"`
+	Platform        string   `json:"platform,omitempty"`
 	ContentMode     string   `json:"content_mode,omitempty"`
 	EditorialPrompt string   `json:"editorial_prompt,omitempty"`
 	Tone            string   `json:"tone,omitempty"`
@@ -123,6 +125,8 @@ type channelScheduleJSON struct {
 func encodeChannelConfig(cfg ChannelConfig) (string, string, error) {
 	cfg = cfg.WithDefaults()
 	locBytes, err := json.Marshal(channelLocaleJSON{
+		DisplayName:     cfg.DisplayName,
+		Platform:        cfg.Platform,
 		ContentMode:     cfg.ContentMode,
 		EditorialPrompt: cfg.EditorialPrompt,
 		Tone:            cfg.Tone,
@@ -154,6 +158,8 @@ func decodeChannelConfig(localeRaw, scheduleRaw string) ChannelConfig {
 	_ = json.Unmarshal([]byte(scheduleRaw), &sched)
 
 	return ChannelConfig{
+		DisplayName:     loc.DisplayName,
+		Platform:        loc.Platform,
 		ContentMode:     loc.ContentMode,
 		EditorialPrompt: loc.EditorialPrompt,
 		Tone:            loc.Tone,
@@ -333,6 +339,32 @@ func (r *Repository) UpdateChannel(ctx context.Context, id string, input UpdateC
 	}
 
 	return r.GetChannel(ctx, id)
+}
+
+func (r *Repository) DeleteChannel(ctx context.Context, id string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin delete channel tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, _ = tx.ExecContext(ctx, `DELETE FROM channel_connections WHERE channel_id = ?`, id)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM daily_runs WHERE channel_id = ?`, id)
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM channels WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete channel: %w", err)
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("delete channel rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+
+	return tx.Commit()
 }
 
 func seedDepartments(ctx context.Context, tx *sql.Tx, compID string) error {
