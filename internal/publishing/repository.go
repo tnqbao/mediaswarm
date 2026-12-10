@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/tnqbao/mediaswarm/internal/provider"
+	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
 
 var (
@@ -314,6 +315,176 @@ func (r *Repository) UpdatePublicationResult(ctx context.Context, pubID, attempt
 	}
 
 	return tx.Commit()
+}
+
+// BeginPublicationAtomic persists the publication intent, attempt record, and workflow
+// transition to PUBLISHING inside a single SQLite transaction before any external HTTP call.
+func (r *Repository) BeginPublicationAtomic(ctx context.Context, wf workflow.Workflow, revisionID, channelID, phase string) (Publication, string, workflow.Workflow, error) {
+	pubID := uuid.NewString()
+	attemptID := uuid.NewString()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Publication{}, "", workflow.Workflow{}, fmt.Errorf("begin atomic publication tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO publications (id, workflow_id, final_revision_id, channel_id, state, remote_ids_json)
+		 VALUES (?, ?, ?, ?, 'publishing', '{}')`,
+		pubID, wf.ID, revisionID, channelID,
+	)
+	if err != nil {
+		return Publication{}, "", workflow.Workflow{}, fmt.Errorf("%w: %v", ErrAlreadyPublished, err)
+	}
+
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO publication_attempts (id, publication_id, attempt_no, request_id, phase, outcome, created_at)
+		 VALUES (?, ?, 1, ?, ?, 'in_flight', ?)`,
+		attemptID, pubID, attemptID, phase, now,
+	)
+	if err != nil {
+		return Publication{}, "", workflow.Workflow{}, fmt.Errorf("insert publication attempt: %w", err)
+	}
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE workflows SET state = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?`,
+		string(workflow.StatePublishing), now, wf.ID, wf.Version,
+	)
+	if err != nil {
+		return Publication{}, "", workflow.Workflow{}, fmt.Errorf("transition workflow to PUBLISHING: %w", err)
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return Publication{}, "", workflow.Workflow{}, workflow.ErrConflict
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Publication{}, "", workflow.Workflow{}, fmt.Errorf("commit atomic publication intent: %w", err)
+	}
+
+	wf.State = workflow.StatePublishing
+	wf.Version++
+	return Publication{
+		ID:              pubID,
+		WorkflowID:      wf.ID,
+		FinalRevisionID: revisionID,
+		ChannelID:       channelID,
+		State:           "publishing",
+	}, attemptID, wf, nil
+}
+
+// CompletePublicationAtomic persists the publication outcome, preserves any previously known
+// remote_id, updates the workflow state, and enqueues follow-up reconcile/insights tasks atomically.
+func (r *Repository) CompletePublicationAtomic(ctx context.Context, wf workflow.Workflow, pubID, attemptID, state, remoteID, permalink, outcome string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin complete publication tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevRaw string
+	if err := tx.QueryRowContext(ctx, `SELECT remote_ids_json FROM publications WHERE id = ?`, pubID).Scan(&prevRaw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("load existing publication remote_ids: %w", err)
+	}
+
+	var prev map[string]string
+	_ = json.Unmarshal([]byte(prevRaw), &prev)
+	if remoteID == "" && prev != nil {
+		remoteID = prev["remote_id"]
+	}
+	if permalink == "" && prev != nil {
+		permalink = prev["permalink"]
+	}
+
+	remoteMeta, _ := json.Marshal(map[string]string{
+		"remote_id": remoteID,
+		"permalink": permalink,
+	})
+
+	if _, err := tx.ExecContext(ctx, `UPDATE publications SET state = ?, remote_ids_json = ? WHERE id = ?`, state, string(remoteMeta), pubID); err != nil {
+		return fmt.Errorf("update publication: %w", err)
+	}
+
+	if attemptID != "" {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE publication_attempts SET remote_id = COALESCE(NULLIF(?, ''), remote_id), outcome = ? WHERE id = ?`,
+			remoteID, outcome, attemptID,
+		); err != nil {
+			return fmt.Errorf("update publication attempt: %w", err)
+		}
+	}
+
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339)
+
+	var nextWFState workflow.State
+	switch state {
+	case "published":
+		nextWFState = workflow.StatePublished
+	case "unknown":
+		nextWFState = workflow.StatePublishUnknown
+	case "failed":
+		nextWFState = workflow.StateRetryWait
+	}
+
+	if nextWFState != "" && wf.ID != "" && wf.State != nextWFState {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE workflows SET state = ?, version = version + 1, updated_at = ? WHERE id = ? AND version = ?`,
+			string(nextWFState), nowStr, wf.ID, wf.Version,
+		); err != nil {
+			return fmt.Errorf("update workflow state to %s: %w", nextWFState, err)
+		}
+	}
+
+	if state == "processing" && wf.ID != "" {
+		if err := enqueueDedupTaskTx(ctx, tx, wf.ID, "reconcile", 5, now.Add(30*time.Second), nowStr); err != nil {
+			return err
+		}
+	}
+
+	if state == "published" && wf.ID != "" {
+		if err := enqueueDedupTaskTx(ctx, tx, wf.ID, "insights", 1, now.Add(5*time.Minute), nowStr); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
+}
+
+func enqueueDedupTaskTx(ctx context.Context, tx *sql.Tx, workflowID, taskType string, priority int, runAfter time.Time, nowStr string) error {
+	var existing int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(1) FROM tasks WHERE workflow_id = ? AND type = ? AND status IN ('queued', 'running')`,
+		workflowID, taskType,
+	).Scan(&existing); err != nil {
+		return fmt.Errorf("check duplicate %s task: %w", taskType, err)
+	}
+
+	if existing > 0 {
+		return nil
+	}
+
+	_, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO tasks (id, workflow_id, agent_id, type, status, priority, attempts, run_after, created_at, updated_at)
+		 VALUES (?, ?, NULL, ?, 'queued', ?, 0, ?, ?, ?)`,
+		uuid.NewString(), workflowID, taskType, priority, runAfter.UTC().Format(time.RFC3339), nowStr, nowStr,
+	)
+	if err != nil {
+		return fmt.Errorf("enqueue %s task: %w", taskType, err)
+	}
+
+	return nil
 }
 
 func (r *Repository) GetPublicationByWorkflow(ctx context.Context, workflowID string) (Publication, error) {
