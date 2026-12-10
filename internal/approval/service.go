@@ -260,7 +260,7 @@ func (s *Service) dispatchCommand(ctx context.Context, cmd string) error {
 	case "/resume":
 		return s.updateCompanyStatus(ctx, "running")
 	case "/help", "/start":
-		return s.tg.SendMessage(ctx, "MediaSwarm Control Panel — chọn thao tác nhanh bên dưới:", mainMenuButtons())
+		return s.tg.SendMessage(ctx, "🎛 MediaSwarm — Bảng điều khiển nhanh:", mainMenuButtons())
 	default:
 		return nil
 	}
@@ -269,76 +269,118 @@ func (s *Service) dispatchCommand(ctx context.Context, cmd string) error {
 func mainMenuButtons() [][]telegram.InlineButton {
 	return [][]telegram.InlineButton{
 		{
-			{Text: "Status", CallbackData: "cmd:status"},
-			{Text: "Pending", CallbackData: "cmd:pending"},
-			{Text: "Channels", CallbackData: "cmd:channels"},
+			{Text: "📊 Báo cáo", CallbackData: "cmd:today"},
+			{Text: "📋 Trạng thái", CallbackData: "cmd:status"},
+			{Text: "⏳ Chờ duyệt", CallbackData: "cmd:pending"},
 		},
 		{
-			{Text: "Today Report", CallbackData: "cmd:today"},
-			{Text: "Resume", CallbackData: "cmd:resume"},
-			{Text: "Pause", CallbackData: "cmd:pause"},
+			{Text: "📺 Kênh", CallbackData: "cmd:channels"},
+			{Text: "▶️ Chạy tiếp", CallbackData: "cmd:resume"},
+			{Text: "⏸ Tạm dừng", CallbackData: "cmd:pause"},
 		},
 	}
 }
 
 func (s *Service) replyDailyReport(ctx context.Context) error {
 	if s.dailyReport == nil {
-		return s.tg.SendMessage(ctx, "Daily reporting service is not configured.", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Chưa bật dịch vụ báo cáo ngày.", nil)
 	}
 
 	text, err := s.dailyReport(ctx)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "Failed to build daily report.", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không tạo được báo cáo hôm nay.", nil)
 	}
 
-	return s.tg.SendMessage(ctx, text, mainMenuButtons())
+	return s.tg.SendMessage(ctx, text, nil)
 }
 
 func (s *Service) replyStatus(ctx context.Context) error {
 	comp, err := s.companies.GetCompany(ctx)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "Company status unavailable", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không lấy được trạng thái hệ thống.", nil)
 	}
 
-	return s.tg.SendMessage(ctx, fmt.Sprintf("Company: %s\nStatus: %s\nTimezone: %s", comp.Name, comp.Status, comp.Timezone), mainMenuButtons())
+	statusLabel := "⏸ Đang tạm dừng"
+	if comp.Status == "running" {
+		statusLabel = "🟢 Đang hoạt động"
+	}
+
+	channels, _ := s.companies.ListChannels(ctx)
+	enabledCount := 0
+	for _, ch := range channels {
+		if ch.Enabled {
+			enabledCount++
+		}
+	}
+
+	wfs, _ := s.workflows.ListWorkflows(ctx, 50)
+	pendingCount := 0
+	for _, wf := range wfs {
+		if wf.State == workflow.StateIdeaReviewPending || wf.State == workflow.StateFinalReviewPending {
+			pendingCount++
+		}
+	}
+
+	text := fmt.Sprintf(
+		"🏢 %s\n\n• Trạng thái: %s\n• Kênh đang bật: %d/%d\n• Bài chờ duyệt: %d\n• Múi giờ: %s",
+		comp.Name, statusLabel, enabledCount, len(channels), pendingCount, comp.Timezone,
+	)
+	return s.tg.SendMessage(ctx, text, nil)
 }
 
 func (s *Service) replyPending(ctx context.Context) error {
 	wfs, err := s.workflows.ListWorkflows(ctx, 50)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "Could not list pending workflows", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không tải được danh sách chờ duyệt.", nil)
+	}
+
+	channels, _ := s.companies.ListChannels(ctx)
+	chName := make(map[string]string, len(channels))
+	for _, ch := range channels {
+		chName[ch.ID] = ch.Key
 	}
 
 	var lines []string
 	for _, wf := range wfs {
-		if wf.State == workflow.StateIdeaReviewPending || wf.State == workflow.StateFinalReviewPending {
-			lines = append(lines, fmt.Sprintf("- %s [%s] (channel %s)", wf.ID, wf.State, wf.ChannelID))
+		if wf.State == workflow.StateIdeaReviewPending {
+			lines = append(lines, fmt.Sprintf("• %s — Chờ duyệt ý tưởng (Gate 1)", chName[wf.ChannelID]))
+		}
+		if wf.State == workflow.StateFinalReviewPending {
+			lines = append(lines, fmt.Sprintf("• %s — Chờ duyệt bản cuối (Gate 2)", chName[wf.ChannelID]))
 		}
 	}
 
 	if len(lines) == 0 {
-		return s.tg.SendMessage(ctx, "No workflows pending approval.", nil)
+		return s.tg.SendMessage(ctx, "✅ Hiện không có bài nào chờ duyệt.", nil)
 	}
 
-	return s.tg.SendMessage(ctx, "Pending approvals:\n"+strings.Join(lines, "\n"), nil)
+	return s.tg.SendMessage(ctx, "⏳ Danh sách chờ duyệt:\n\n"+strings.Join(lines, "\n"), nil)
 }
 
 func (s *Service) replyChannels(ctx context.Context) error {
 	channels, err := s.companies.ListChannels(ctx)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "Could not list channels", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không tải được danh sách kênh.", nil)
 	}
 
 	lines := make([]string, 0, len(channels))
 	for _, ch := range channels {
-		state := "disabled"
+		icon := "⏸"
 		if ch.Enabled {
-			state = "enabled"
+			icon = "✅"
 		}
-		lines = append(lines, fmt.Sprintf("- %s (%s, target %d/day)", ch.Key, state, ch.DailyTarget))
+		mode := "Tin tức"
+		if ch.Config.ContentMode == company.ContentModeCreative {
+			mode = "Sáng tạo"
+		}
+		sched := "Đăng ngay"
+		if ch.Config.PublishingMode == company.PublishingModeScheduled && len(ch.Config.PostingTimes) > 0 {
+			sched = "Hẹn giờ " + strings.Join(ch.Config.PostingTimes, ", ")
+		}
+		lines = append(lines, fmt.Sprintf("%s %s — %s | %d bài/ngày | %s", icon, ch.Key, mode, ch.DailyTarget, sched))
 	}
 
-	return s.tg.SendMessage(ctx, "Channels:\n"+strings.Join(lines, "\n"), nil)
+	return s.tg.SendMessage(ctx, "📺 Danh sách kênh:\n\n"+strings.Join(lines, "\n"), nil)
 }
 
 func (s *Service) updateCompanyStatus(ctx context.Context, status string) error {

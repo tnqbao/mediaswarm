@@ -176,28 +176,71 @@ func (s *Service) MarkDeliveryStatus(ctx context.Context, reportID, status, deli
 }
 
 func FormatTelegramSummary(r DailyReport) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Daily Report (%s | %s) — Company: %s\n", r.LocalDate, r.Timezone, r.CompanyStatus)
+	statusLabel := "⏸ Đang tạm dừng"
+	if r.CompanyStatus == "running" {
+		statusLabel = "🟢 Đang hoạt động"
+	}
+
+	var totalPublished, totalPending, totalInFlight, totalBlocked int
+	var activeLines []string
+	idleChannels := 0
+
 	for _, ch := range r.Channels {
-		fmt.Fprintf(&b, "\n• %s (target %d): created=%d, pending=%d, published=%d, in_flight=%d, blocked=%d",
-			ch.ChannelKey, ch.DailyTarget, ch.WorkflowsCreated, ch.PendingApprovals, ch.PublishedConfirmed, ch.ProcessingOrUnknown, ch.FailedOrBlocked)
-		for _, ins := range ch.Insights {
-			val := "unknown"
-			if ins.Value != nil {
-				val = fmt.Sprintf("%.0f", *ins.Value)
-			}
-			fmt.Fprintf(&b, "\n  insight %s (%s): %s @ %s", ins.Metric, ins.Period, val, ins.CollectedAt)
+		totalPublished += ch.PublishedConfirmed
+		totalPending += ch.PendingApprovals
+		totalInFlight += ch.ProcessingOrUnknown
+		totalBlocked += ch.FailedOrBlocked
+
+		hasActivity := ch.WorkflowsCreated > 0 || ch.PublishedConfirmed > 0 || ch.PendingApprovals > 0 || ch.ProcessingOrUnknown > 0 || ch.FailedOrBlocked > 0 || len(ch.Insights) > 0
+		if !hasActivity {
+			idleChannels++
+			continue
 		}
+
+		line := fmt.Sprintf("• %s — %d/%d bài đã đăng", ch.ChannelKey, ch.PublishedConfirmed, ch.DailyTarget)
+		if ch.PendingApprovals > 0 {
+			line += fmt.Sprintf(" | %d chờ duyệt", ch.PendingApprovals)
+		}
+		if ch.ProcessingOrUnknown > 0 {
+			line += fmt.Sprintf(" | %d đang xử lý", ch.ProcessingOrUnknown)
+		}
+		if ch.FailedOrBlocked > 0 {
+			line += fmt.Sprintf(" | %d lỗi", ch.FailedOrBlocked)
+		}
+		for _, ins := range ch.Insights {
+			val := "chưa có dữ liệu"
+			if ins.Value != nil {
+				val = fmt.Sprintf("%.0f lượt xem", *ins.Value)
+			}
+			line += fmt.Sprintf("\n   ↳ %s", val)
+		}
+		activeLines = append(activeLines, line)
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "📊 BÁO CÁO NGÀY %s (%s)\nTrạng thái: %s\n", r.LocalDate, r.Timezone, statusLabel)
+	fmt.Fprintf(&b, "\n📌 Tổng quan hôm nay:\n• Đã đăng: %d bài\n• Chờ duyệt: %d bài\n• Đang xử lý: %d bài\n• Lỗi/tạm chặn: %d bài",
+		totalPublished, totalPending, totalInFlight, totalBlocked)
+
+	b.WriteString("\n\n📺 Theo kênh:\n")
+	if len(activeLines) > 0 {
+		b.WriteString(strings.Join(activeLines, "\n"))
+	}
+	if idleChannels > 0 {
+		if len(activeLines) > 0 {
+			b.WriteString("\n")
+		}
+		fmt.Fprintf(&b, "• %d kênh khác chưa có bài hôm nay", idleChannels)
 	}
 
 	if len(r.Usage) > 0 {
-		b.WriteString("\n\nUsage:")
+		b.WriteString("\n\n⚙️ Tài nguyên đã dùng:")
 		for _, u := range r.Usage {
 			if u.MeasuredTotal != nil {
-				fmt.Fprintf(&b, "\n- %s/%s: %.0f %s", u.Provider, u.UsageType, *u.MeasuredTotal, u.Unit)
+				fmt.Fprintf(&b, "\n• %s (%s): %.0f %s", u.Provider, u.UsageType, *u.MeasuredTotal, u.Unit)
 			}
 			if u.UnknownCount > 0 {
-				fmt.Fprintf(&b, " (+%d unknown)", u.UnknownCount)
+				fmt.Fprintf(&b, " (+%d chưa rõ)", u.UnknownCount)
 			}
 		}
 	}

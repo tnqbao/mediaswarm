@@ -63,7 +63,7 @@ func TestDailyReportTimezoneWindowConfirmedCountsAndUnknownMetrics(t *testing.T)
 	}
 
 	text := FormatTelegramSummary(s1)
-	if !strings.Contains(text, "published=1") || !strings.Contains(text, "unknown") {
+	if !strings.Contains(text, "Đã đăng: 1 bài") || !strings.Contains(text, "chưa có dữ liệu") {
 		t.Fatalf("unexpected Telegram summary: %s", text)
 	}
 }
