@@ -71,17 +71,8 @@ func (p *Pipeline) Handlers() map[string]TaskHandler {
 	}
 }
 
-func (p *Pipeline) OnApproved(ctx context.Context, gate, workflowID, _ string) error {
-	if gate == "gate1" {
-		_, err := p.queue.Enqueue(ctx, workflowID, nil, "produce", 8, time.Now().UTC())
-		return err
-	}
-
-	if gate == "gate2" {
-		_, err := p.queue.Enqueue(ctx, workflowID, nil, "publish", 10, time.Now().UTC())
-		return err
-	}
-
+func (p *Pipeline) OnApproved(_ context.Context, _, _, _ string) error {
+	// Next-stage task enqueueing is committed atomically inside workflow.ApplyApprovalTx.
 	return nil
 }
 
@@ -264,10 +255,18 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		locale = cfg.Locale
 	}
 
+	var externalPageID string
+	_ = p.db.QueryRowContext(
+		ctx,
+		`SELECT external_page_id FROM channel_connections WHERE channel_id = ? AND provider = 'facebook' AND status = 'active' LIMIT 1`,
+		wf.ChannelID,
+	).Scan(&externalPageID)
+
 	mediaType := provider.MediaType(cfg.MediaType)
 	finalRev, qc, err := p.production.ProduceAndReview(ctx, t.WorkflowID, production.ContentBrief{
 		ProposalRevisionID: propRevID,
 		ContentMode:        contentMode,
+		ExternalPageID:     externalPageID,
 		Title:              prop.Topic,
 		Caption:            prop.Angle,
 		Locale:             locale,

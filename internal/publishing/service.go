@@ -65,11 +65,6 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 		return Publication{}, err
 	}
 
-	caption, mediaPath, err := verifyApprovedPayloadAndArtifact(approved, input.IsReel)
-	if err != nil {
-		return Publication{}, err
-	}
-
 	ch, err := s.repo.GetProviderChannel(ctx, wf.ChannelID)
 	if err != nil {
 		return Publication{}, err
@@ -77,6 +72,11 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 
 	if input.ExternalPageID != "" && input.ExternalPageID != ch.ExternalPageID {
 		return Publication{}, ErrWrongPage
+	}
+
+	caption, mediaPath, err := verifyApprovedPayloadAndArtifact(approved, ch.ExternalPageID, input.IsReel)
+	if err != nil {
+		return Publication{}, err
 	}
 
 	if wf.State == workflow.StateFinalApproved {
@@ -214,18 +214,28 @@ func (s *Service) CollectInsights(ctx context.Context, publicationID string) ([]
 	return s.repo.SaveInsights(ctx, pub.ID, pub.ChannelID, snap)
 }
 
-func verifyApprovedPayloadAndArtifact(approved ApprovedRevision, isReel bool) (string, string, error) {
+func verifyApprovedPayloadAndArtifact(approved ApprovedRevision, channelExternalPageID string, isReel bool) (string, string, error) {
 	sum := sha256.Sum256([]byte(approved.PayloadJSON))
 	if hex.EncodeToString(sum[:]) != approved.Digest {
 		return "", "", ErrApprovalMismatch
 	}
 
 	var payload struct {
-		Caption   string             `json:"caption"`
-		MediaType provider.MediaType `json:"media_type"`
+		Caption        string             `json:"caption"`
+		MediaType      provider.MediaType `json:"media_type"`
+		ExternalPageID string             `json:"external_page_id"`
+		ArtifactSHA256 string             `json:"artifact_sha256"`
 	}
 	if err := json.Unmarshal([]byte(approved.PayloadJSON), &payload); err != nil {
 		return "", "", fmt.Errorf("parse approved revision payload: %w", err)
+	}
+
+	if payload.ExternalPageID != "" && payload.ExternalPageID != channelExternalPageID {
+		return "", "", ErrWrongPage
+	}
+
+	if payload.ArtifactSHA256 != "" && payload.ArtifactSHA256 != approved.ArtifactSHA256 {
+		return "", "", ErrArtifactTampered
 	}
 
 	if payload.MediaType == provider.MediaImage && isReel {
