@@ -57,6 +57,10 @@ func (s *Service) Transition(ctx context.Context, workflowID string, expectedVer
 	return s.repo.Transition(ctx, workflowID, expectedVersion, to)
 }
 
+func (s *Service) LatestRevisionByKind(ctx context.Context, workflowID, kind string) (Revision, error) {
+	return s.repo.LatestRevisionByKind(ctx, workflowID, kind)
+}
+
 func (s *Service) CreateRevision(ctx context.Context, workflowID, kind string, parentID *string, payloadJSON string) (Revision, error) {
 	sum := sha256.Sum256([]byte(payloadJSON))
 	rev := Revision{

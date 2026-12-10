@@ -78,6 +78,10 @@ func (s *Service) WithPolling(interval, timeout time.Duration) *Service {
 	return s
 }
 
+func (s *Service) LatestArtifactPath(ctx context.Context, revisionID string) (string, error) {
+	return s.repo.LatestArtifactPath(ctx, revisionID)
+}
+
 func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief ContentBrief) (workflow.Revision, QualityReport, error) {
 	wf, err := s.workflows.GetWorkflow(ctx, workflowID)
 	if err != nil {

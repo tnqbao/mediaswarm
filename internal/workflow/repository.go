@@ -141,6 +141,24 @@ func (r *Repository) CreateRevisionAtomic(ctx context.Context, rev Revision) (Re
 	return rev, nil
 }
 
+func (r *Repository) LatestRevisionByKind(ctx context.Context, workflowID, kind string) (Revision, error) {
+	var rev Revision
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT id, workflow_id, kind, parent_id, revision_no, payload_json, digest, created_at
+		 FROM content_revisions WHERE workflow_id = ? AND kind = ? ORDER BY revision_no DESC LIMIT 1`,
+		workflowID, kind,
+	).Scan(&rev.ID, &rev.WorkflowID, &rev.Kind, &rev.ParentID, &rev.RevisionNo, &rev.PayloadJSON, &rev.Digest, &rev.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Revision{}, ErrNotFound
+	}
+	if err != nil {
+		return Revision{}, fmt.Errorf("load latest %s revision: %w", kind, err)
+	}
+
+	return rev, nil
+}
+
 func (r *Repository) RecordApproval(ctx context.Context, workflowID string, input ApprovalInput, nextState State) (Workflow, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {

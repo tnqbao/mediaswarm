@@ -15,6 +15,12 @@ const (
 	StatusRunning   = "running"
 	StatusCompleted = "completed"
 	StatusFailed    = "failed"
+
+	TypeResearch  = "research"
+	TypeProduce   = "produce"
+	TypePublish   = "publish"
+	TypeReconcile = "reconcile"
+	TypeInsights  = "insights"
 )
 
 var ErrNotOwned = errors.New("task is not owned by worker or lease expired")
@@ -229,6 +235,33 @@ func (q *Queue) RecoverExpiredLeases(ctx context.Context) (int64, error) {
 	}
 
 	return res.RowsAffected()
+}
+
+func (q *Queue) CountByWorkflowAndType(ctx context.Context, workflowID, taskType string) (int, error) {
+	var count int
+	if err := q.db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(1) FROM tasks WHERE workflow_id = ? AND type = ?`,
+		workflowID, taskType,
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count tasks by workflow and type: %w", err)
+	}
+
+	return count, nil
+}
+
+func (q *Queue) RescheduleQueued(ctx context.Context, workflowID, taskType string, runAfter time.Time) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	_, err := q.db.ExecContext(
+		ctx,
+		`UPDATE tasks SET run_after = ?, updated_at = ? WHERE workflow_id = ? AND type = ? AND status = ?`,
+		runAfter.UTC().Format(time.RFC3339), nowStr, workflowID, taskType, StatusQueued,
+	)
+	if err != nil {
+		return fmt.Errorf("reschedule queued %s task: %w", taskType, err)
+	}
+
+	return nil
 }
 
 func requireOwned(res sql.Result) error {

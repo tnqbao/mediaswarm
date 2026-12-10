@@ -57,6 +57,23 @@ func (r *Repository) CountFinalRevisions(ctx context.Context, workflowID string)
 	return count, nil
 }
 
+func (r *Repository) LatestArtifactPath(ctx context.Context, revisionID string) (string, error) {
+	var path string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT storage_key FROM artifacts WHERE revision_id = ? ORDER BY created_at DESC LIMIT 1`,
+		revisionID,
+	).Scan(&path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("load latest artifact path: %w", err)
+	}
+
+	return path, nil
+}
+
 func (r *Repository) GetGenerationJob(ctx context.Context, clientRequestID string) (*GenerationRecord, error) {
 	var rec GenerationRecord
 	var mediaType string
