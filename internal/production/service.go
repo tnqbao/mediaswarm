@@ -35,6 +35,7 @@ type ContentBrief struct {
 	MediaType          provider.MediaType `json:"media_type"`
 	MediaOrigin        string             `json:"media_origin,omitempty"`
 	SourceImageURL     string             `json:"source_image_url,omitempty"`
+	ReuseArtifactPath  string             `json:"-"`
 	AspectRatio        string             `json:"aspect_ratio,omitempty"`
 	Prompt             string             `json:"prompt"`
 	SourceRefs         []string           `json:"source_refs"`
@@ -128,17 +129,28 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 	}
 
 	var artifact provider.Artifact
-	usedSourceImage := false
-	if brief.ContentMode != "creative" && brief.MediaType == provider.MediaImage && len(brief.SourceRefs) > 0 && revAttempt == 1 {
+	mediaResolved := false
+
+	if strings.TrimSpace(brief.ReuseArtifactPath) != "" {
+		if reused, rErr := s.copyReusableArtifact(wf.ID, revAttempt, brief.ReuseArtifactPath); rErr == nil {
+			artifact = reused
+			if brief.MediaOrigin == "" {
+				brief.MediaOrigin = "reused_existing"
+			}
+			mediaResolved = true
+		}
+	}
+
+	if !mediaResolved && brief.ContentMode != "creative" && brief.MediaType == provider.MediaImage && len(brief.SourceRefs) > 0 && revAttempt == 1 {
 		if srcArt, srcImgURL, srcErr := s.fetchSourceImage(ctx, wf.ID, revAttempt, brief.SourceRefs); srcErr == nil {
 			artifact = srcArt
 			brief.MediaOrigin = "source_image"
 			brief.SourceImageURL = srcImgURL
-			usedSourceImage = true
+			mediaResolved = true
 		}
 	}
 
-	if !usedSourceImage {
+	if !mediaResolved {
 		stableReqID := fmt.Sprintf("gen:%s:%s:rev%d:%s", wf.ID, brief.ProposalRevisionID, revAttempt, brief.MediaType)
 		artifact, err = s.executeOrResumeGeneration(ctx, wf.ID, brief, revAttempt, stableReqID)
 		if err != nil {
@@ -178,6 +190,51 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 	}
 
 	return rev, report, nil
+}
+
+func (s *Service) copyReusableArtifact(workflowID string, revAttempt int, srcPath string) (provider.Artifact, error) {
+	data, err := os.ReadFile(strings.TrimSpace(srcPath))
+	if err != nil {
+		return provider.Artifact{}, fmt.Errorf("read reusable artifact: %w", err)
+	}
+	if len(data) == 0 {
+		return provider.Artifact{}, fmt.Errorf("reusable artifact is empty")
+	}
+
+	sum := sha256.Sum256(data)
+	hashHex := hex.EncodeToString(sum[:])
+
+	ext := strings.ToLower(filepath.Ext(srcPath))
+	mimeType := "image/png"
+	switch ext {
+	case ".jpg", ".jpeg":
+		mimeType = "image/jpeg"
+	case ".mp4":
+		mimeType = "video/mp4"
+	case ".png":
+		mimeType = "image/png"
+	default:
+		if ext == "" {
+			ext = ".png"
+		}
+	}
+
+	dir := filepath.Join(s.dataDir, "artifacts", filepath.Base(workflowID))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return provider.Artifact{}, fmt.Errorf("create artifact dir: %w", err)
+	}
+
+	outPath := filepath.Join(dir, fmt.Sprintf("reused_rev%d_%s%s", revAttempt, hashHex[:8], ext))
+	if err := os.WriteFile(outPath, data, 0o644); err != nil {
+		return provider.Artifact{}, fmt.Errorf("write reused artifact: %w", err)
+	}
+
+	return provider.Artifact{
+		Path:      outPath,
+		SHA256:    hashHex,
+		MIME:      mimeType,
+		SizeBytes: int64(len(data)),
+	}, nil
 }
 
 func (s *Service) executeOrResumeGeneration(ctx context.Context, workflowID string, brief ContentBrief, revAttempt int, stableReqID string) (provider.Artifact, error) {
