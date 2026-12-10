@@ -148,13 +148,26 @@ func (r *Repository) RecordApproval(ctx context.Context, workflowID string, inpu
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	wf, err := ApplyApprovalTx(ctx, tx, workflowID, input, nextState)
+	if err != nil {
+		return Workflow{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Workflow{}, fmt.Errorf("commit approval: %w", err)
+	}
+
+	return wf, nil
+}
+
+func ApplyApprovalTx(ctx context.Context, tx *sql.Tx, workflowID string, input ApprovalInput, nextState State) (Workflow, error) {
 	expectedKind := "proposal"
 	if input.Gate == "gate2" {
 		expectedKind = "final"
 	}
 
 	var latestID, storedDigest string
-	err = tx.QueryRowContext(
+	err := tx.QueryRowContext(
 		ctx,
 		`SELECT id, digest FROM content_revisions WHERE workflow_id = ? AND kind = ? ORDER BY revision_no DESC LIMIT 1`,
 		workflowID, expectedKind,
@@ -201,11 +214,41 @@ func (r *Repository) RecordApproval(ctx context.Context, workflowID string, inpu
 		return Workflow{}, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return Workflow{}, fmt.Errorf("commit approval: %w", err)
+	if input.Decision == "approve" {
+		if err := enqueueNextStageTx(ctx, tx, workflowID, input.Gate, now); err != nil {
+			return Workflow{}, err
+		}
 	}
 
 	return wf, nil
+}
+
+func enqueueNextStageTx(ctx context.Context, tx *sql.Tx, workflowID, gate, now string) error {
+	var stage string
+	var priority int
+
+	switch gate {
+	case "gate1":
+		stage = "produce"
+		priority = 8
+	case "gate2":
+		stage = "publish"
+		priority = 10
+	default:
+		return nil
+	}
+
+	_, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO tasks (id, workflow_id, agent_id, type, status, priority, attempts, run_after, created_at, updated_at)
+		 VALUES (?, ?, NULL, ?, 'queued', ?, 0, ?, ?, ?)`,
+		uuid.NewString(), workflowID, stage, priority, now, now, now,
+	)
+	if err != nil {
+		return fmt.Errorf("enqueue next stage %s: %w", stage, err)
+	}
+
+	return nil
 }
 
 func (r *Repository) ListEvents(ctx context.Context, afterSeq int64, limit int) ([]Event, error) {

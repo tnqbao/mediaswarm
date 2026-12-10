@@ -20,6 +20,9 @@ import (
 type ContentBrief struct {
 	ProposalRevisionID string             `json:"proposal_revision_id"`
 	ContentMode        string             `json:"content_mode,omitempty"`
+	ExternalPageID     string             `json:"external_page_id,omitempty"`
+	ArtifactSHA256     string             `json:"artifact_sha256,omitempty"`
+	ScheduleAt         string             `json:"schedule_at,omitempty"`
 	Title              string             `json:"title"`
 	Caption            string             `json:"caption"`
 	Locale             string             `json:"locale"`
@@ -119,6 +122,7 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 		return workflow.Revision{}, QualityReport{}, err
 	}
 
+	brief.ArtifactSHA256 = artifact.SHA256
 	payload, err := json.Marshal(brief)
 	if err != nil {
 		return workflow.Revision{}, QualityReport{}, fmt.Errorf("marshal brief: %w", err)

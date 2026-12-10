@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/tnqbao/mediaswarm/internal/workflow"
 )
 
 var ErrCallbackUnavailable = errors.New("callback action is expired, already consumed, or unauthorized")
@@ -138,4 +140,98 @@ func (r *Repository) ConsumeCallbackAction(ctx context.Context, opaqueID, actor 
 	}
 
 	return target, nil
+}
+
+// ConsumeAndApprove atomically consumes the callback action, records the workflow approval,
+// and enqueues the next pipeline stage inside a single SQLite transaction.
+func (r *Repository) ConsumeAndApprove(ctx context.Context, opaqueID, actor string) (CallbackTarget, workflow.Workflow, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return CallbackTarget{}, workflow.Workflow{}, fmt.Errorf("begin atomic approval tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var rawTarget string
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT approval_target FROM callback_actions WHERE opaque_id = ? AND allowed_actor = ? AND consumed_at IS NULL AND expires_at > ?`,
+		opaqueID, actor, now,
+	).Scan(&rawTarget)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CallbackTarget{}, workflow.Workflow{}, ErrCallbackUnavailable
+	}
+	if err != nil {
+		return CallbackTarget{}, workflow.Workflow{}, fmt.Errorf("select callback action: %w", err)
+	}
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE callback_actions SET consumed_at = ? WHERE opaque_id = ? AND allowed_actor = ? AND consumed_at IS NULL`,
+		now, opaqueID, actor,
+	)
+	if err != nil {
+		return CallbackTarget{}, workflow.Workflow{}, fmt.Errorf("consume callback action: %w", err)
+	}
+
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return CallbackTarget{}, workflow.Workflow{}, fmt.Errorf("callback consume rows affected: %w", err)
+	}
+	if affected == 0 {
+		return CallbackTarget{}, workflow.Workflow{}, ErrCallbackUnavailable
+	}
+
+	var target CallbackTarget
+	if err := json.Unmarshal([]byte(rawTarget), &target); err != nil {
+		return CallbackTarget{}, workflow.Workflow{}, fmt.Errorf("unmarshal callback target: %w", err)
+	}
+
+	nextState, err := resolveGateNextState(target.Gate, target.Decision)
+	if err != nil {
+		return CallbackTarget{}, workflow.Workflow{}, err
+	}
+
+	wf, err := workflow.ApplyApprovalTx(ctx, tx, target.WorkflowID, workflow.ApprovalInput{
+		Gate:       target.Gate,
+		RevisionID: target.RevisionID,
+		Digest:     target.Digest,
+		Decision:   target.Decision,
+		OperatorID: actor,
+	}, nextState)
+	if err != nil {
+		return target, workflow.Workflow{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return CallbackTarget{}, workflow.Workflow{}, fmt.Errorf("commit atomic approval: %w", err)
+	}
+
+	return target, wf, nil
+}
+
+func resolveGateNextState(gate, decision string) (workflow.State, error) {
+	switch gate {
+	case "gate1":
+		switch decision {
+		case "approve":
+			return workflow.StateIdeaApproved, nil
+		case "revise":
+			return workflow.StateResearching, nil
+		case "reject":
+			return workflow.StateRejected, nil
+		}
+	case "gate2":
+		switch decision {
+		case "approve":
+			return workflow.StateFinalApproved, nil
+		case "revise":
+			return workflow.StateCreating, nil
+		case "reject":
+			return workflow.StateRejected, nil
+		}
+	}
+
+	return "", fmt.Errorf("invalid gate %q or decision %q", gate, decision)
 }

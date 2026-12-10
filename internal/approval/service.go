@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -61,21 +62,26 @@ func (s *Service) SendProposalApproval(ctx context.Context, wf workflow.Workflow
 }
 
 func (s *Service) SendFinalPreview(ctx context.Context, wf workflow.Workflow, rev workflow.Revision, mediaPath string, isVideo bool, caption string) error {
+	trimmedPath := strings.TrimSpace(mediaPath)
+	if trimmedPath == "" {
+		return fmt.Errorf("final preview requires a valid media artifact path")
+	}
+
+	if _, err := os.Stat(trimmedPath); err != nil {
+		return fmt.Errorf("final preview media artifact unreadable: %w", err)
+	}
+
 	rows, err := s.createGateButtons(ctx, wf.ID, "gate2", rev)
 	if err != nil {
 		return err
 	}
 
 	text := fmt.Sprintf("[Gate 2 — Final Preview #%d]\n\n%s", rev.RevisionNo, strings.TrimSpace(caption))
-	if strings.TrimSpace(mediaPath) == "" {
-		return s.tg.SendMessage(ctx, text, rows)
-	}
-
 	if isVideo {
-		return s.tg.SendVideo(ctx, mediaPath, text, rows)
+		return s.tg.SendVideo(ctx, trimmedPath, text, rows)
 	}
 
-	return s.tg.SendPhoto(ctx, mediaPath, text, rows)
+	return s.tg.SendPhoto(ctx, trimmedPath, text, rows)
 }
 
 func (s *Service) ProcessUpdate(ctx context.Context, upd telegram.Update) error {
@@ -192,9 +198,13 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 	}
 
 	actor := formatOwnerActor(cb.From.ID)
-	target, err := s.repo.ConsumeCallbackAction(ctx, data, actor)
+	target, wf, err := s.repo.ConsumeAndApprove(ctx, data, actor)
 	if errors.Is(err, ErrCallbackUnavailable) {
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Action expired or already processed")
+		return nil
+	}
+	if errors.Is(err, workflow.ErrDigestMismatch) || errors.Is(err, workflow.ErrInvalidTransition) || errors.Is(err, workflow.ErrNotFound) || errors.Is(err, workflow.ErrConflict) {
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Approval rejected: workflow state changed")
 		return nil
 	}
 	if err != nil {
@@ -202,21 +212,9 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 		return err
 	}
 
-	wf, err := s.workflows.RecordApproval(ctx, target.WorkflowID, workflow.ApprovalInput{
-		Gate:       target.Gate,
-		RevisionID: target.RevisionID,
-		Digest:     target.Digest,
-		Decision:   target.Decision,
-		OperatorID: actor,
-	})
-	if err != nil {
-		_ = s.tg.AnswerCallback(ctx, cb.ID, "Approval rejected: workflow state changed")
-		return nil
-	}
-
 	if target.Decision == "approve" && s.onApproved != nil {
 		if err := s.onApproved(ctx, target.Gate, target.WorkflowID, target.RevisionID); err != nil {
-			s.logger.Warn("post-approval stage enqueue failed", "gate", target.Gate, "workflow_id", target.WorkflowID, "error", err)
+			s.logger.Warn("post-approval hook failed", "gate", target.Gate, "workflow_id", target.WorkflowID, "error", err)
 		}
 	}
 
