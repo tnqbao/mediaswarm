@@ -366,7 +366,9 @@ func buildProposalSummary(ch company.Channel, cfg company.ChannelConfig, wf work
 	}
 
 	schedLabel := "Đăng ngay sau khi duyệt"
-	if wf.NextActionAt != nil && strings.TrimSpace(*wf.NextActionAt) != "" {
+	if wf.DailyRunID == nil && (wf.NextActionAt == nil || strings.TrimSpace(*wf.NextActionAt) == "") {
+		schedLabel = "Đăng ngay (Ngoài lịch hàng ngày)"
+	} else if wf.NextActionAt != nil && strings.TrimSpace(*wf.NextActionAt) != "" {
 		schedLabel = strings.TrimSpace(*wf.NextActionAt)
 	} else if cfg.PublishingMode == company.PublishingModeScheduled && len(cfg.PostingTimes) > 0 {
 		schedLabel = "Theo lịch (" + strings.Join(cfg.PostingTimes, ", ") + ")"
