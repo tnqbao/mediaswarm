@@ -94,24 +94,12 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 		return Publication{}, err
 	}
 
-	if wf.State == workflow.StateFinalApproved {
-		wf, err = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StateScheduled)
-		if err != nil {
-			return Publication{}, err
-		}
-	}
-
-	wf, err = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StatePublishing)
-	if err != nil {
-		return Publication{}, err
-	}
-
 	phase := "photo"
 	if input.IsReel {
 		phase = "reel"
 	}
 
-	pub, attemptID, err := s.repo.CreatePublicationAndAttempt(ctx, wf.ID, approved.RevisionID, wf.ChannelID, phase)
+	pub, attemptID, wf, err := s.repo.BeginPublicationAtomic(ctx, wf, approved.RevisionID, wf.ChannelID, phase)
 	if err != nil {
 		return Publication{}, err
 	}
@@ -132,14 +120,8 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 		finalState = "published"
 	}
 
-	if err := s.repo.UpdatePublicationResult(ctx, pub.ID, attemptID, finalState, receipt.RemoteID, receipt.Permalink, finalState); err != nil {
+	if err := s.repo.CompletePublicationAtomic(ctx, wf, pub.ID, attemptID, finalState, receipt.RemoteID, receipt.Permalink, finalState); err != nil {
 		return Publication{}, err
-	}
-
-	if finalState == "published" {
-		if _, err := s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StatePublished); err != nil {
-			return Publication{}, err
-		}
 	}
 
 	pub.State = finalState
@@ -310,12 +292,10 @@ func hashFileSHA256(path string) (string, error) {
 func (s *Service) handlePublishError(ctx context.Context, wf workflow.Workflow, pub Publication, attemptID string, pubErr error) (Publication, error) {
 	var pErr *provider.ProviderError
 	if errors.As(pubErr, &pErr) && pErr.Class == provider.ErrOutcomeUnknown {
-		_ = s.repo.UpdatePublicationResult(ctx, pub.ID, attemptID, "unknown", "", "", "unknown")
-		_, _ = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StatePublishUnknown)
+		_ = s.repo.CompletePublicationAtomic(ctx, wf, pub.ID, attemptID, "unknown", pub.RemoteID, pub.Permalink, "unknown")
 		return Publication{}, pubErr
 	}
 
-	_ = s.repo.UpdatePublicationResult(ctx, pub.ID, attemptID, "failed", "", "", "failed")
-	_, _ = s.workflows.Transition(ctx, wf.ID, wf.Version, workflow.StateRetryWait)
+	_ = s.repo.CompletePublicationAtomic(ctx, wf, pub.ID, attemptID, "failed", pub.RemoteID, pub.Permalink, "failed")
 	return Publication{}, pubErr
 }
