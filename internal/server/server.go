@@ -44,6 +44,8 @@ func New(addr string, adminToken string, ready ReadinessChecker, logger *slog.Lo
 		logger: logger,
 	}
 
+	s.engine.GET("/", s.serveAdminUI)
+
 	api := s.engine.Group("/api/v1")
 	api.GET("/health/live", s.healthLive)
 	api.GET("/health/ready", s.healthReady)

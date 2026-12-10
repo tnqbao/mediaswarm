@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -117,5 +118,20 @@ func TestAdminRoutesRequireOwnerTokenAndAllowExtensionPreflight(t *testing.T) {
 	srv.Engine().ServeHTTP(okRec, authed)
 	if okRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 with token, got %d", okRec.Code)
+	}
+}
+
+func TestServerServesEmbeddedAdminUI(t *testing.T) {
+	srv := New("127.0.0.1:0", "secret-admin-token", nil, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	srv.Engine().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for embedded admin UI, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "MediaSwarm") {
+		t.Fatal("expected embedded admin UI HTML content")
 	}
 }
