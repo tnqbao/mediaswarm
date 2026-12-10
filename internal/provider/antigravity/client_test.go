@@ -100,3 +100,27 @@ func TestExecute_InvalidJSON(t *testing.T) {
 		t.Fatalf("expected ErrUpstreamChanged, got %v", err)
 	}
 }
+
+func TestExecute_PassesModelAndEffortFlags(t *testing.T) {
+	var captured []string
+	client := New("agy", 5*time.Second).
+		WithModel("gemini-4-hydrogen-low").
+		WithEffort("low").
+		WithRunner(func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+			captured = append([]string(nil), args...)
+			return []byte(`{"status":"SUCCESS","response":"ok"}`), nil, nil
+		})
+
+	if _, err := client.Execute(context.Background(), provider.AgentRequest{Prompt: "ping"}); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+
+	joined := ""
+	for _, a := range captured {
+		joined += a + " "
+	}
+
+	if joined != "-p ping --output-format json --model gemini-4-hydrogen-low --effort low " {
+		t.Fatalf("unexpected agy args: %q", joined)
+	}
+}

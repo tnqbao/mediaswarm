@@ -99,7 +99,7 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	}
 	defer museDriver.Shutdown()
 
-	agyClient := antigravity.New(cfg.AgyBin, 2*time.Minute)
+	agyClient := antigravity.New(cfg.AgyBin, 2*time.Minute).WithModel(cfg.AgyModel).WithEffort(cfg.AgyEffort)
 	resSvc := research.NewService(research.NewRepository(db.SQL()), wfSvc, news.New())
 	prodSvc := production.NewService(
 		production.NewRepository(db.SQL()),

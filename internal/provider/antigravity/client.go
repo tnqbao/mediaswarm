@@ -22,6 +22,8 @@ type RunnerFunc func(ctx context.Context, bin string, args []string, workDir str
 
 type Client struct {
 	bin     string
+	model   string
+	effort  string
 	timeout time.Duration
 	runner  RunnerFunc
 }
@@ -60,6 +62,16 @@ func (c *Client) WithRunner(runner RunnerFunc) *Client {
 	return c
 }
 
+func (c *Client) WithModel(model string) *Client {
+	c.model = strings.TrimSpace(model)
+	return c
+}
+
+func (c *Client) WithEffort(effort string) *Client {
+	c.effort = strings.TrimSpace(effort)
+	return c
+}
+
 func (c *Client) Health(ctx context.Context) (provider.ProviderHealth, error) {
 	health := provider.ProviderHealth{
 		Provider:     providerName,
@@ -94,6 +106,12 @@ func (c *Client) Execute(ctx context.Context, req provider.AgentRequest) (provid
 
 	started := time.Now()
 	args := []string{"-p", req.Prompt, "--output-format", "json"}
+	if c.model != "" {
+		args = append(args, "--model", c.model)
+	}
+	if c.effort != "" {
+		args = append(args, "--effort", c.effort)
+	}
 
 	stdout, stderr, err := c.runner(execCtx, c.bin, args, req.WorkDir)
 	duration := time.Since(started)
