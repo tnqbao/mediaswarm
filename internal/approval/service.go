@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,14 +23,18 @@ const callbackTTL = 48 * time.Hour
 type ApprovalHook func(ctx context.Context, gate, workflowID, revisionID string) error
 
 type Service struct {
-	repo        *Repository
-	workflows   *workflow.Service
-	companies   *company.Repository
-	tg          *telegram.Client
-	ownerID     int64
-	logger      *slog.Logger
-	onApproved  ApprovalHook
-	dailyReport func(ctx context.Context) (string, error)
+	repo          *Repository
+	workflows     *workflow.Service
+	companies     *company.Repository
+	tg            *telegram.Client
+	ownerID       int64
+	logger        *slog.Logger
+	onApproved    ApprovalHook
+	dailyReport   func(ctx context.Context) (string, error)
+	fbLister      PageLister
+	pageConnector PageConnector
+	wizMu         sync.Mutex
+	wizard        *wizardState
 }
 
 func NewService(repo *Repository, workflows *workflow.Service, companies *company.Repository, tg *telegram.Client, ownerID int64, logger *slog.Logger) *Service {
@@ -54,6 +59,12 @@ func (s *Service) WithOnApproved(hook ApprovalHook) *Service {
 
 func (s *Service) WithDailyReportProvider(fn func(ctx context.Context) (string, error)) *Service {
 	s.dailyReport = fn
+	return s
+}
+
+func (s *Service) WithChannelOnboarding(lister PageLister, connector PageConnector) *Service {
+	s.fbLister = lister
+	s.pageConnector = connector
 	return s
 }
 
@@ -202,6 +213,9 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "OK")
 		return s.dispatchCommand(ctx, "/"+strings.TrimPrefix(data, "cmd:"))
 	}
+	if strings.HasPrefix(data, "ch:") {
+		return s.handleChannelCallback(ctx, cb, data)
+	}
 
 	actor := formatOwnerActor(cb.From.ID)
 	target, wf, err := s.repo.ConsumeAndApprove(ctx, data, actor)
@@ -236,7 +250,16 @@ func (s *Service) handleCommand(ctx context.Context, msg *telegram.Message) erro
 		return nil
 	}
 
-	fields := strings.Fields(strings.TrimSpace(msg.Text))
+	raw := strings.TrimSpace(msg.Text)
+	if raw == "" {
+		return nil
+	}
+
+	if handled, err := s.handleWizardText(ctx, raw); handled {
+		return err
+	}
+
+	fields := strings.Fields(raw)
 	if len(fields) == 0 {
 		return nil
 	}
@@ -355,32 +378,6 @@ func (s *Service) replyPending(ctx context.Context) error {
 	}
 
 	return s.tg.SendMessage(ctx, "⏳ Danh sách chờ duyệt:\n\n"+strings.Join(lines, "\n"), nil)
-}
-
-func (s *Service) replyChannels(ctx context.Context) error {
-	channels, err := s.companies.ListChannels(ctx)
-	if err != nil {
-		return s.tg.SendMessage(ctx, "⚠️ Không tải được danh sách kênh.", nil)
-	}
-
-	lines := make([]string, 0, len(channels))
-	for _, ch := range channels {
-		icon := "⏸"
-		if ch.Enabled {
-			icon = "✅"
-		}
-		mode := "Tin tức"
-		if ch.Config.ContentMode == company.ContentModeCreative {
-			mode = "Sáng tạo"
-		}
-		sched := "Đăng ngay"
-		if ch.Config.PublishingMode == company.PublishingModeScheduled && len(ch.Config.PostingTimes) > 0 {
-			sched = "Hẹn giờ " + strings.Join(ch.Config.PostingTimes, ", ")
-		}
-		lines = append(lines, fmt.Sprintf("%s %s — %s | %d bài/ngày | %s", icon, ch.Key, mode, ch.DailyTarget, sched))
-	}
-
-	return s.tg.SendMessage(ctx, "📺 Danh sách kênh:\n\n"+strings.Join(lines, "\n"), nil)
 }
 
 func (s *Service) updateCompanyStatus(ctx context.Context, status string) error {

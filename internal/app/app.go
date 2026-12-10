@@ -149,6 +149,7 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	var bgWG sync.WaitGroup
 	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil).WithAgents(agentRepo).WithBudgets(budgetRepo)
 	if apprSvc != nil {
+		apprSvc.WithChannelOnboarding(fbClient, pubSvc)
 		apprSvc.WithDailyReportProvider(func(rctx context.Context) (string, error) {
 			rep, rerr := repSvc.BuildDailyReport(rctx, reporting.ReportTypeDailySummary, "", "")
 			if rerr != nil {

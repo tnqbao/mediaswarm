@@ -72,6 +72,32 @@ func (c *Client) VerifyConnection(ctx context.Context, channel provider.Channel)
 	}, nil
 }
 
+type ManagedPage struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	AccessToken string `json:"access_token"`
+}
+
+// ListManagedPages queries Meta Graph API /me/accounts using a User Access Token to discover
+// Facebook Pages the owner manages along with their Page Access Tokens.
+func (c *Client) ListManagedPages(ctx context.Context, userAccessToken string) ([]ManagedPage, error) {
+	token := strings.TrimSpace(userAccessToken)
+	if token == "" {
+		return nil, provider.NewError(providerName, provider.ErrAuthRequired, "user access token is required", nil)
+	}
+
+	endpoint := fmt.Sprintf("%s/%s/me/accounts?fields=id,name,access_token&limit=50", c.baseURL, c.apiVersion)
+	var resp struct {
+		Data []ManagedPage `json:"data"`
+	}
+
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, token, nil, &resp); err != nil {
+		return nil, err
+	}
+
+	return resp.Data, nil
+}
+
 func (c *Client) Publish(ctx context.Context, req provider.PublicationRequest) (provider.PublicationReceipt, error) {
 	if req.Channel.ExternalPageID == "" || req.Channel.AccessToken == "" {
 		return provider.PublicationReceipt{}, provider.NewError(providerName, provider.ErrAuthRequired, "page credentials required", nil)
