@@ -18,15 +18,16 @@ import (
 )
 
 var (
-	ErrNotFound          = errors.New("publishing record not found")
-	ErrAlreadyPublished  = errors.New("workflow revision already has a publication record")
-	ErrPageNotConnected  = errors.New("no Facebook Page connected for channel")
-	ErrApprovalMismatch  = errors.New("revision is not the latest Gate 2 approved revision")
-	ErrArtifactTampered  = errors.New("artifact hash does not match approved revision")
-	ErrCaptionMismatch   = errors.New("caption does not match Gate 2 approved revision")
-	ErrWrongPage         = errors.New("destination Page does not match channel connection")
-	ErrPublishBlocked    = errors.New("publishing blocked: company paused or channel disabled")
-	ErrScheduledInFuture = errors.New("publication is scheduled for a future time")
+	ErrNotFound           = errors.New("publishing record not found")
+	ErrAlreadyPublished   = errors.New("workflow revision already has a publication record")
+	ErrPageNotConnected   = errors.New("no Facebook Page connected for channel")
+	ErrApprovalMismatch   = errors.New("revision is not the latest Gate 2 approved revision")
+	ErrArtifactTampered   = errors.New("artifact hash does not match approved revision")
+	ErrCaptionMismatch    = errors.New("caption does not match Gate 2 approved revision")
+	ErrWrongPage          = errors.New("destination Page does not match channel connection")
+	ErrIncompleteManifest = errors.New("approved revision manifest is missing mandatory fields")
+	ErrPublishBlocked     = errors.New("publishing blocked: company paused or channel disabled")
+	ErrScheduledInFuture  = errors.New("publication is scheduled for a future time")
 )
 
 type Repository struct {

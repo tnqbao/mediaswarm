@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,7 +108,7 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 	// 3. Approved Photo workflow publishes to PUBLISHED and collects insights.
 	imgPath := filepath.Join(t.TempDir(), "img.jpg")
 	_ = os.WriteFile(imgPath, []byte("jpeg-bytes"), 0o600)
-	wfPhoto, revPhoto := createApprovedWorkflowWithArtifact(t, ctx, db.SQL(), wfSvc, chID, "Hello Facebook", imgPath)
+	wfPhoto, revPhoto := createApprovedWorkflowWithArtifact(t, ctx, db.SQL(), wfSvc, chID, "page-100", "image", "Hello Facebook", imgPath)
 
 	// Wrong destination Page must be rejected.
 	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfPhoto.ID, RevisionID: revPhoto.ID, ExternalPageID: "wrong-page"}); err == nil {
@@ -143,7 +144,7 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 	// 4. Approved Reel workflow starts as processing and reconciles to PUBLISHED.
 	vidPath := filepath.Join(t.TempDir(), "reel.mp4")
 	_ = os.WriteFile(vidPath, []byte("mp4-bytes"), 0o600)
-	wfReel, revReel := createApprovedWorkflowWithArtifact(t, ctx, db.SQL(), wfSvc, chID, "Hello Reel", vidPath)
+	wfReel, revReel := createApprovedWorkflowWithArtifact(t, ctx, db.SQL(), wfSvc, chID, "page-100", "text_to_video", "Hello Reel", vidPath)
 
 	reelPub, err := svc.PublishApproved(ctx, PublishInput{
 		WorkflowID: wfReel.ID,
@@ -163,9 +164,25 @@ func TestPublishPhotoReelReconcileAndInsights(t *testing.T) {
 	if gotReelWF.State != workflow.StatePublished {
 		t.Fatalf("expected PUBLISHED reel workflow after reconcile, got %s", gotReelWF.State)
 	}
+
+	// 5. Incomplete manifest (missing external_page_id) must be rejected.
+	imgPath2 := filepath.Join(t.TempDir(), "img2.jpg")
+	_ = os.WriteFile(imgPath2, []byte("jpeg-bytes-2"), 0o600)
+	wfIncomplete, revIncomplete := createApprovedWorkflowWithArtifact(t, ctx, db.SQL(), wfSvc, chID, "", "image", "Incomplete manifest", imgPath2)
+	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfIncomplete.ID, RevisionID: revIncomplete.ID}); !errors.Is(err, ErrIncompleteManifest) {
+		t.Fatalf("expected ErrIncompleteManifest, got %v", err)
+	}
+
+	// 6. Changing connected Page after Gate 2 approval must block publishing.
+	imgPath3 := filepath.Join(t.TempDir(), "img3.jpg")
+	_ = os.WriteFile(imgPath3, []byte("jpeg-bytes-3"), 0o600)
+	wfRedirect, revRedirect := createApprovedWorkflowWithArtifact(t, ctx, db.SQL(), wfSvc, chID, "page-old", "image", "Redirect test", imgPath3)
+	if _, err := svc.PublishApproved(ctx, PublishInput{WorkflowID: wfRedirect.ID, RevisionID: revRedirect.ID}); !errors.Is(err, ErrWrongPage) {
+		t.Fatalf("expected ErrWrongPage when connected Page differs from approved manifest, got %v", err)
+	}
 }
 
-func createApprovedWorkflowWithArtifact(t *testing.T, ctx context.Context, sqlDB *sql.DB, wfSvc *workflow.Service, chID, caption, mediaPath string) (workflow.Workflow, workflow.Revision) {
+func createApprovedWorkflowWithArtifact(t *testing.T, ctx context.Context, sqlDB *sql.DB, wfSvc *workflow.Service, chID, externalPageID, mediaType, caption, mediaPath string) (workflow.Workflow, workflow.Revision) {
 	t.Helper()
 	wf, _ := wfSvc.CreateWorkflow(ctx, chID, nil)
 	wf, _ = wfSvc.Transition(ctx, wf.ID, wf.Version, workflow.StateResearching)
@@ -174,12 +191,15 @@ func createApprovedWorkflowWithArtifact(t *testing.T, ctx context.Context, sqlDB
 	wf, _ = wfSvc.RecordApproval(ctx, wf.ID, workflow.ApprovalInput{Gate: "gate1", RevisionID: prop.ID, Digest: prop.Digest, Decision: "approve", OperatorID: "owner"})
 	wf, _ = wfSvc.Transition(ctx, wf.ID, wf.Version, workflow.StateCreating)
 	wf, _ = wfSvc.Transition(ctx, wf.ID, wf.Version, workflow.StateProducing)
-	finalRev, _ := wfSvc.CreateRevision(ctx, wf.ID, "final", &prop.ID, `{"caption":"`+caption+`"}`)
 
 	hash, err := hashFileSHA256(mediaPath)
 	if err != nil {
 		t.Fatalf("hash artifact: %v", err)
 	}
+
+	payload := `{"caption":"` + caption + `","media_type":"` + mediaType + `","external_page_id":"` + externalPageID + `","artifact_sha256":"` + hash + `"}`
+	finalRev, _ := wfSvc.CreateRevision(ctx, wf.ID, "final", &prop.ID, payload)
+
 	_, err = sqlDB.ExecContext(ctx, `INSERT INTO artifacts (id, revision_id, storage_key, sha256, mime, size, created_at) VALUES (?, ?, ?, ?, 'image/jpeg', 10, '2026-12-10T00:00:00Z')`, "art-"+finalRev.ID, finalRev.ID, mediaPath, hash)
 	if err != nil {
 		t.Fatalf("insert artifact: %v", err)
