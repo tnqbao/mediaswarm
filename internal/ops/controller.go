@@ -40,14 +40,14 @@ type Overview struct {
 }
 
 type Controller struct {
-	db        *sql.DB
+	repo      *Repository
 	companies *company.Repository
 	checkers  []HealthChecker
 }
 
 func NewController(db *sql.DB, companies *company.Repository, checkers ...HealthChecker) *Controller {
 	return &Controller{
-		db:        db,
+		repo:      NewRepository(db),
 		companies: companies,
 		checkers:  checkers,
 	}
@@ -62,7 +62,7 @@ func (ctrl *Controller) providerHealth(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	results := make([]provider.ProviderHealth, 0, len(ctrl.checkers)+1)
+	results := make([]provider.ProviderHealth, 0, len(ctrl.checkers)+2)
 	for _, chk := range ctrl.checkers {
 		if chk == nil {
 			continue
@@ -77,18 +77,22 @@ func (ctrl *Controller) providerHealth(c *gin.Context) {
 		results = append(results, h)
 	}
 
-	var fbPages int
-	_ = ctrl.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM channel_connections WHERE platform = 'facebook'`).Scan(&fbPages)
+	fbPages, err := ctrl.repo.CountFacebookConnections(ctx)
 	fbHealth := provider.ProviderHealth{
 		Provider:     "facebook",
 		Readiness:    provider.ReadinessNotConfigured,
-		Capabilities: map[string]bool{"publish_photo": fbPages > 0, "publish_reel": fbPages > 0, "insights": fbPages > 0},
+		Capabilities: map[string]bool{"publish_photo": false, "publish_reel": false, "insights": false},
 		Message:      "no Facebook Page connected yet",
 		CheckedAt:    time.Now().UTC(),
 	}
-	if fbPages > 0 {
+	if err != nil {
+		fbHealth.Readiness = provider.ReadinessDegraded
+		fbHealth.Message = "failed to query Facebook Page connections"
+	}
+	if err == nil && fbPages > 0 {
 		fbHealth.Readiness = provider.ReadinessReady
-		fbHealth.Message = "Facebook Page connection(s) configured"
+		fbHealth.Capabilities = map[string]bool{"publish_photo": true, "publish_reel": true, "insights": true}
+		fbHealth.Message = "Facebook Page connection(s) configured (live publish requires owner Gate 2 approval)"
 	}
 	results = append(results, fbHealth)
 
@@ -118,10 +122,29 @@ func (ctrl *Controller) overview(c *gin.Context) {
 		return
 	}
 
-	wfCounts := queryGroupCounts(ctx, ctrl.db, `SELECT state, COUNT(1) FROM workflows GROUP BY state`)
-	taskCounts := queryGroupCounts(ctx, ctrl.db, `SELECT status, COUNT(1) FROM tasks GROUP BY status`)
-	pubs := queryRecentPublications(ctx, ctrl.db)
-	events := queryRecentEvents(ctx, ctrl.db)
+	wfCounts, err := ctrl.repo.WorkflowCounts(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load workflow counts"})
+		return
+	}
+
+	taskCounts, err := ctrl.repo.TaskCounts(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load task counts"})
+		return
+	}
+
+	pubs, err := ctrl.repo.RecentPublications(ctx, 10)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load recent publications"})
+		return
+	}
+
+	events, err := ctrl.repo.RecentEvents(ctx, 20)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load recent events"})
+		return
+	}
 
 	c.JSON(http.StatusOK, Overview{
 		Company:            comp,
@@ -131,59 +154,4 @@ func (ctrl *Controller) overview(c *gin.Context) {
 		RecentPublications: pubs,
 		RecentEvents:       events,
 	})
-}
-
-func queryGroupCounts(ctx context.Context, db *sql.DB, query string) map[string]int {
-	counts := make(map[string]int)
-	rows, err := db.QueryContext(ctx, query)
-	if err != nil {
-		return counts
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var key string
-		var n int
-		if err := rows.Scan(&key, &n); err == nil {
-			counts[key] = n
-		}
-	}
-
-	return counts
-}
-
-func queryRecentPublications(ctx context.Context, db *sql.DB) []PublicationSummary {
-	rows, err := db.QueryContext(ctx, `SELECT id, workflow_id, channel_id, state FROM publications ORDER BY rowid DESC LIMIT 10`)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	var out []PublicationSummary
-	for rows.Next() {
-		var p PublicationSummary
-		if err := rows.Scan(&p.ID, &p.WorkflowID, &p.ChannelID, &p.State); err == nil {
-			out = append(out, p)
-		}
-	}
-
-	return out
-}
-
-func queryRecentEvents(ctx context.Context, db *sql.DB) []EventSummary {
-	rows, err := db.QueryContext(ctx, `SELECT sequence, aggregate_type, aggregate_id, event_type, created_at FROM events ORDER BY sequence DESC LIMIT 20`)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	var out []EventSummary
-	for rows.Next() {
-		var ev EventSummary
-		if err := rows.Scan(&ev.Sequence, &ev.AggregateType, &ev.AggregateID, &ev.EventType, &ev.CreatedAt); err == nil {
-			out = append(out, ev)
-		}
-	}
-
-	return out
 }

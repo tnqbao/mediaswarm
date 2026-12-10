@@ -63,11 +63,11 @@ func NewPipeline(
 
 func (p *Pipeline) Handlers() map[string]TaskHandler {
 	return map[string]TaskHandler{
-		"research":  p.handleResearch,
-		"produce":   p.handleProduce,
-		"publish":   p.handlePublish,
-		"reconcile": p.handleReconcile,
-		"insights":  p.handleInsights,
+		task.TypeResearch:  p.handleResearch,
+		task.TypeProduce:   p.handleProduce,
+		task.TypePublish:   p.handlePublish,
+		task.TypeReconcile: p.handleReconcile,
+		task.TypeInsights:  p.handleInsights,
 	}
 }
 
@@ -243,12 +243,7 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 
 	cfg := ch.Config.WithDefaults()
 
-	var propRevID, rawPayload string
-	err = p.db.QueryRowContext(
-		ctx,
-		`SELECT id, payload_json FROM content_revisions WHERE workflow_id = ? AND kind = 'proposal' ORDER BY revision_no DESC LIMIT 1`,
-		t.WorkflowID,
-	).Scan(&propRevID, &rawPayload)
+	propRev, err := p.workflows.LatestRevisionByKind(ctx, t.WorkflowID, "proposal")
 	if err != nil {
 		return fmt.Errorf("load proposal revision: %w", err)
 	}
@@ -261,7 +256,7 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		Rationale   string   `json:"rationale"`
 		SourceURLs  []string `json:"source_urls"`
 	}
-	if err := json.Unmarshal([]byte(rawPayload), &prop); err != nil {
+	if err := json.Unmarshal([]byte(propRev.PayloadJSON), &prop); err != nil {
 		return fmt.Errorf("parse proposal revision: %w", err)
 	}
 
@@ -291,7 +286,7 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 
 	mediaType := provider.MediaType(cfg.MediaType)
 	finalRev, qc, err := p.production.ProduceAndReview(ctx, t.WorkflowID, production.ContentBrief{
-		ProposalRevisionID: propRevID,
+		ProposalRevisionID: propRev.ID,
 		ContentMode:        contentMode,
 		ExternalPageID:     externalPageID,
 		ScheduleAt:         scheduleAt,
@@ -311,8 +306,10 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		return nil
 	}
 
-	var artPath string
-	_ = p.db.QueryRowContext(ctx, `SELECT storage_key FROM artifacts WHERE revision_id = ? ORDER BY created_at DESC LIMIT 1`, finalRev.ID).Scan(&artPath)
+	artPath, err := p.production.LatestArtifactPath(ctx, finalRev.ID)
+	if err != nil {
+		return fmt.Errorf("load final artifact path: %w", err)
+	}
 
 	previewCaption := prop.Angle
 	if externalPageID != "" {
@@ -323,17 +320,15 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 	}
 
 	isVideo := mediaType == provider.MediaTextToVideo || mediaType == provider.MediaImageToVideo
-	wf, _ = p.workflows.GetWorkflow(ctx, t.WorkflowID)
+	wf, err = p.workflows.GetWorkflow(ctx, t.WorkflowID)
+	if err != nil {
+		return fmt.Errorf("reload workflow for Gate 2 preview: %w", err)
+	}
 	return p.approvals.SendFinalPreview(ctx, wf, finalRev, artPath, isVideo, previewCaption)
 }
 
 func (p *Pipeline) handlePublish(ctx context.Context, t task.Task) error {
-	var finalRevID, rawPayload string
-	err := p.db.QueryRowContext(
-		ctx,
-		`SELECT id, payload_json FROM content_revisions WHERE workflow_id = ? AND kind = 'final' ORDER BY revision_no DESC LIMIT 1`,
-		t.WorkflowID,
-	).Scan(&finalRevID, &rawPayload)
+	finalRev, err := p.workflows.LatestRevisionByKind(ctx, t.WorkflowID, "final")
 	if err != nil {
 		return fmt.Errorf("load final revision: %w", err)
 	}
@@ -341,12 +336,14 @@ func (p *Pipeline) handlePublish(ctx context.Context, t task.Task) error {
 	var payload struct {
 		MediaType provider.MediaType `json:"media_type"`
 	}
-	_ = json.Unmarshal([]byte(rawPayload), &payload)
+	if err := json.Unmarshal([]byte(finalRev.PayloadJSON), &payload); err != nil {
+		return fmt.Errorf("parse final revision payload: %w", err)
+	}
 	isReel := payload.MediaType == provider.MediaTextToVideo || payload.MediaType == provider.MediaImageToVideo
 
 	_, err = p.publishing.PublishApproved(ctx, publishing.PublishInput{
 		WorkflowID: t.WorkflowID,
-		RevisionID: finalRevID,
+		RevisionID: finalRev.ID,
 		IsReel:     isReel,
 	})
 	return err
@@ -361,8 +358,10 @@ func (p *Pipeline) handleReconcile(ctx context.Context, t task.Task) error {
 	}
 
 	if strings.EqualFold(pub.State, "processing") {
-		var count int
-		_ = p.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM tasks WHERE workflow_id = ? AND type = 'reconcile'`, t.WorkflowID).Scan(&count)
+		count, countErr := p.queue.CountByWorkflowAndType(ctx, t.WorkflowID, task.TypeReconcile)
+		if countErr != nil {
+			return countErr
+		}
 		if count >= maxReconcileChecks {
 			return p.publishing.MarkPublicationUnknownByWorkflow(ctx, t.WorkflowID)
 		}
@@ -372,12 +371,7 @@ func (p *Pipeline) handleReconcile(ctx context.Context, t task.Task) error {
 			delay = 5 * time.Minute
 		}
 
-		_, err = p.db.ExecContext(
-			ctx,
-			`UPDATE tasks SET run_after = ? WHERE workflow_id = ? AND type = 'reconcile' AND status = 'queued'`,
-			time.Now().UTC().Add(delay).Format(time.RFC3339), t.WorkflowID,
-		)
-		return err
+		return p.queue.RescheduleQueued(ctx, t.WorkflowID, task.TypeReconcile, time.Now().UTC().Add(delay))
 	}
 
 	return nil
