@@ -313,3 +313,117 @@ func TestCreativeModeSkipsRSSAndResearchRejectsUnverifiedSource(t *testing.T) {
 		t.Fatalf("expected 1 RSS fetch in research mode, got %d", rssHits)
 	}
 }
+
+type stubReconcileFB struct {
+	mu             sync.Mutex
+	reconcileCalls int
+}
+
+func (s *stubReconcileFB) Health(_ context.Context) (provider.ProviderHealth, error) {
+	return provider.ProviderHealth{Provider: "facebook", Readiness: provider.ReadinessReady}, nil
+}
+
+func (s *stubReconcileFB) VerifyConnection(_ context.Context, _ provider.Channel) (provider.Capabilities, error) {
+	return provider.Capabilities{CanPublishPhoto: true, CanPublishReel: true, CanReadInsights: true}, nil
+}
+
+func (s *stubReconcileFB) Publish(_ context.Context, _ provider.PublicationRequest) (provider.PublicationReceipt, error) {
+	return provider.PublicationReceipt{RemoteID: "vid-1", Status: "processing"}, nil
+}
+
+func (s *stubReconcileFB) Reconcile(_ context.Context, _ provider.Channel, remoteID string) (provider.PublicationReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reconcileCalls++
+	if s.reconcileCalls < 3 {
+		return provider.PublicationReceipt{RemoteID: remoteID, Status: "processing"}, nil
+	}
+	return provider.PublicationReceipt{RemoteID: remoteID, Status: "published", Permalink: "https://fb.example/vid-1"}, nil
+}
+
+func (s *stubReconcileFB) Insights(_ context.Context, _ provider.InsightsRequest) (provider.InsightsSnapshot, error) {
+	v := float64(123)
+	return provider.InsightsSnapshot{
+		Period: "lifetime",
+		Metrics: map[string]*float64{
+			"post_media_view": &v,
+		},
+	}, nil
+}
+
+func TestReconcileLoopProcessingToPublishedAndInsights(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := database.Open(filepath.Join(tmp, "reconcile.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.MigrateUp(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	compRepo := company.NewRepository(db.SQL())
+	_ = compRepo.EnsureSeeded(ctx, "main")
+	comp, _ := compRepo.GetCompany(ctx)
+	_ = compRepo.UpdateStatus(ctx, comp.ID, "running")
+	channels, _ := compRepo.ListChannels(ctx)
+
+	wfSvc := workflow.NewService(workflow.NewRepository(db.SQL()))
+	queue := task.NewQueue(db.SQL())
+	fb := &stubReconcileFB{}
+	pubRepo, _ := publishing.NewRepository(db.SQL(), bytes.Repeat([]byte{5}, 32))
+	pubSvc := publishing.NewService(pubRepo, wfSvc, fb)
+	if _, err := pubSvc.ConnectPage(ctx, publishing.ConnectPageInput{ChannelID: channels[0].ID, ExternalPageID: "page-r", AccessToken: "tok"}); err != nil {
+		t.Fatalf("ConnectPage: %v", err)
+	}
+
+	// Prepare a workflow in PUBLISHING with a processing publication.
+	wf, err := wfSvc.CreateWorkflow(ctx, channels[0].ID, nil)
+	if err != nil {
+		t.Fatalf("CreateWorkflow: %v", err)
+	}
+	_, _ = db.SQL().ExecContext(ctx, `UPDATE workflows SET state = 'PUBLISHING' WHERE id = ?`, wf.ID)
+
+	rev, _ := wfSvc.CreateRevision(ctx, wf.ID, "final", nil, `{"caption":"ok","media_type":"image"}`)
+	pub, attID, err := pubRepo.CreatePublicationAndAttempt(ctx, wf.ID, rev.ID, channels[0].ID, "photo")
+	if err != nil {
+		t.Fatalf("CreatePublicationAndAttempt: %v", err)
+	}
+	_ = pubRepo.UpdatePublicationResult(ctx, pub.ID, attID, "processing", "vid-1", "", "processing")
+
+	pipeline := NewPipeline(db.SQL(), compRepo, wfSvc, nil, nil, nil, nil, pubSvc, queue, nil)
+	runner := NewRunner(queue, compRepo, pipeline.Handlers(), Config{Workers: 1, LeaseTTL: time.Minute, MaxAttempts: 2}, nil)
+
+	// Pause the company: reconcile must still run to resolve in-flight publications.
+	_ = compRepo.UpdateStatus(ctx, comp.ID, "paused")
+	_, _ = queue.Enqueue(ctx, wf.ID, nil, "reconcile", 5, time.Now().UTC().Add(-time.Second))
+
+	for i := 0; i < 3; i++ {
+		_, _ = db.SQL().ExecContext(ctx, `UPDATE tasks SET run_after = ? WHERE type = 'reconcile' AND status = 'queued'`, time.Now().UTC().Add(-time.Second).Format(time.RFC3339))
+		if ran, err := runner.RunOnce(ctx, "w1"); err != nil || !ran {
+			t.Fatalf("reconcile step %d failed: ran=%v err=%v", i+1, ran, err)
+		}
+	}
+
+	wf, _ = wfSvc.GetWorkflow(ctx, wf.ID)
+	if wf.State != workflow.StatePublished {
+		t.Fatalf("expected PUBLISHED after 3 reconcile ticks, got %s", wf.State)
+	}
+
+	// Resume company and run enqueued insights task.
+	_ = compRepo.UpdateStatus(ctx, comp.ID, "running")
+	_, _ = db.SQL().ExecContext(ctx, `UPDATE tasks SET run_after = ? WHERE type = 'insights' AND status = 'queued'`, time.Now().UTC().Add(-time.Second).Format(time.RFC3339))
+	if ran, err := runner.RunOnce(ctx, "w1"); err != nil || !ran {
+		t.Fatalf("insights stage failed: ran=%v err=%v", ran, err)
+	}
+
+	var metricVal float64
+	if err := db.SQL().QueryRowContext(ctx, `SELECT value FROM insights WHERE publication_id = ? AND metric = 'post_media_view'`, pub.ID).Scan(&metricVal); err != nil {
+		t.Fatalf("expected persisted post_media_view insight: %v", err)
+	}
+	if metricVal != 123 {
+		t.Fatalf("expected post_media_view=123, got %v", metricVal)
+	}
+}
