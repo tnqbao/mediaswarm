@@ -259,9 +259,14 @@ func (s *Service) replyChannelDetail(ctx context.Context, channelID string) erro
 		}
 	}
 
+	localeLabel := strings.TrimSpace(ch.Config.Locale)
+	if localeLabel == "" {
+		localeLabel = "vi-VN"
+	}
+
 	text := fmt.Sprintf(
-		"📺 %s\n\n• Trạng thái: %s\n• Chủ đề / Idea: %s\n• Chế độ: %s\n• Số bài/ngày: %d bài\n• Lịch đăng: %s\n• Ảnh/Video mẫu (Style): %s",
-		channelLabel(ch), status, idea, mode, ch.DailyTarget, sched, styleRefStatus,
+		"📺 %s\n\n• Trạng thái: %s\n• Chủ đề / Idea: %s\n• Ngôn ngữ: %s\n• Chế độ: %s\n• Số bài/ngày: %d bài\n• Lịch đăng: %s\n• Ảnh/Video mẫu (Style): %s",
+		channelLabel(ch), status, idea, localeLabel, mode, ch.DailyTarget, sched, styleRefStatus,
 	)
 
 	rows := [][]telegram.InlineButton{
@@ -270,17 +275,18 @@ func (s *Service) replyChannelDetail(ctx context.Context, channelID string) erro
 		},
 		{
 			{Text: "✏️ Sửa mô tả / Idea", CallbackData: "ch:edit_idea:" + ch.ID},
+			{Text: "🌐 Ngôn ngữ", CallbackData: "ch:edit_locale:" + ch.ID},
+		},
+		{
 			{Text: "🖼 Ảnh/Video mẫu", CallbackData: "ch:edit_style:" + ch.ID},
-		},
-		{
 			{Text: "🔢 Số bài/ngày", CallbackData: "ch:edit_target:" + ch.ID},
+		},
+		{
 			{Text: "⏰ Lên lịch đăng", CallbackData: "ch:edit_sched:" + ch.ID},
-		},
-		{
 			{Text: "🔄 Đổi chế độ", CallbackData: "ch:toggle_mode:" + ch.ID},
-			{Text: toggleLabel, CallbackData: "ch:toggle:" + ch.ID},
 		},
 		{
+			{Text: toggleLabel, CallbackData: "ch:toggle:" + ch.ID},
 			{Text: "🗑 Xóa kênh", CallbackData: "ch:del_ask:" + ch.ID},
 		},
 		backAndMenuRow("cmd:channels"),
@@ -448,6 +454,51 @@ func (s *Service) handleChannelCallback(ctx context.Context, cb *telegram.Callba
 		s.setWizard(wizardState{step: "edit_idea", channelID: chID})
 		return s.tg.SendMessage(ctx, "✏️ Nhập mô tả / Idea mới cho kênh:", [][]telegram.InlineButton{backAndMenuRow("ch:view:" + chID)})
 
+	case strings.HasPrefix(data, "ch:edit_locale:"):
+		chID := strings.TrimPrefix(data, "ch:edit_locale:")
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Chọn ngôn ngữ")
+		s.setWizard(wizardState{step: "edit_locale", channelID: chID})
+		rows := [][]telegram.InlineButton{
+			{
+				{Text: "🇻🇳 Tiếng Việt (vi-VN)", CallbackData: "ch:set_locale:" + chID + ":vi-VN"},
+				{Text: "🇺🇸 English (en-US)", CallbackData: "ch:set_locale:" + chID + ":en-US"},
+			},
+			{
+				{Text: "🇹🇭 ไทย (th-TH)", CallbackData: "ch:set_locale:" + chID + ":th-TH"},
+				{Text: "🇲🇽 Español (es-MX)", CallbackData: "ch:set_locale:" + chID + ":es-MX"},
+			},
+			{
+				{Text: "🇯🇵 日本語 (ja-JP)", CallbackData: "ch:set_locale:" + chID + ":ja-JP"},
+				{Text: "🇰🇷 한국어 (ko-KR)", CallbackData: "ch:set_locale:" + chID + ":ko-KR"},
+			},
+			backAndMenuRow("ch:view:" + chID),
+		}
+		return s.tg.SendMessage(ctx, "🌐 Chọn ngôn ngữ viết tiêu đề & caption cho kênh (hoặc gõ mã ngôn ngữ khác như `fr-FR`, `zh-CN`):", rows)
+
+	case strings.HasPrefix(data, "ch:set_locale:"):
+		rest := strings.TrimPrefix(data, "ch:set_locale:")
+		idx := strings.LastIndexByte(rest, ':')
+		if idx <= 0 || idx >= len(rest)-1 {
+			_ = s.tg.AnswerCallback(ctx, cb.ID, "Ngôn ngữ không hợp lệ")
+			return nil
+		}
+		chID := rest[:idx]
+		locale := rest[idx+1:]
+		ch, err := s.companies.GetChannel(ctx, chID)
+		if err != nil {
+			_ = s.tg.AnswerCallback(ctx, cb.ID, "Không tìm thấy kênh")
+			return nil
+		}
+		cfg := ch.Config
+		cfg.Locale = locale
+		if _, err := s.companies.UpdateChannel(ctx, chID, company.UpdateChannelInput{Config: &cfg}); err != nil {
+			_ = s.tg.AnswerCallback(ctx, cb.ID, "Cập nhật thất bại")
+			return nil
+		}
+		s.clearWizard()
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Đã đổi ngôn ngữ sang "+locale)
+		return s.replyChannelDetail(ctx, chID)
+
 	case strings.HasPrefix(data, "ch:edit_style:"):
 		chID := strings.TrimPrefix(data, "ch:edit_style:")
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Gửi ảnh/video mẫu")
@@ -510,6 +561,24 @@ func (s *Service) handleWizardMessage(ctx context.Context, msg *telegram.Message
 	}
 
 	switch wiz.step {
+	case "edit_locale":
+		locale := strings.TrimSpace(text)
+		if locale == "" {
+			return true, s.tg.SendMessage(ctx, "⚠️ Vui lòng chọn nút ngôn ngữ hoặc nhập mã ngôn ngữ (vd: `en-US`, `vi-VN`, `th-TH`):", [][]telegram.InlineButton{backAndMenuRow("ch:view:" + wiz.channelID)})
+		}
+		ch, err := s.companies.GetChannel(ctx, wiz.channelID)
+		if err != nil {
+			s.clearWizard()
+			return true, s.tg.SendMessage(ctx, "⚠️ Không tìm thấy kênh.", menuOnlyRow())
+		}
+		cfg := ch.Config
+		cfg.Locale = locale
+		if _, err := s.companies.UpdateChannel(ctx, ch.ID, company.UpdateChannelInput{Config: &cfg}); err != nil {
+			return true, s.tg.SendMessage(ctx, "⚠️ Lưu ngôn ngữ thất bại: "+err.Error(), [][]telegram.InlineButton{backAndMenuRow("ch:view:" + ch.ID)})
+		}
+		s.clearWizard()
+		return true, s.replyChannelDetail(ctx, ch.ID)
+
 	case "edit_style":
 		ch, err := s.companies.GetChannel(ctx, wiz.channelID)
 		if err != nil {
