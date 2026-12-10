@@ -51,6 +51,10 @@ func (s *Service) ListPages(ctx context.Context) ([]PageConnection, error) {
 	return s.repo.ListPages(ctx)
 }
 
+func (s *Service) GetPageByChannel(ctx context.Context, channelID string) (PageConnection, error) {
+	return s.repo.GetPageByChannel(ctx, channelID)
+}
+
 func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publication, error) {
 	wf, err := s.workflows.GetWorkflow(ctx, input.WorkflowID)
 	if err != nil {
@@ -236,17 +240,32 @@ func verifyApprovedPayloadAndArtifact(approved ApprovedRevision, channelExternal
 		MediaType      provider.MediaType `json:"media_type"`
 		ExternalPageID string             `json:"external_page_id"`
 		ArtifactSHA256 string             `json:"artifact_sha256"`
+		ScheduleAt     string             `json:"schedule_at"`
 	}
 	if err := json.Unmarshal([]byte(approved.PayloadJSON), &payload); err != nil {
 		return "", "", fmt.Errorf("parse approved revision payload: %w", err)
 	}
 
-	if payload.ExternalPageID != "" && payload.ExternalPageID != channelExternalPageID {
+	if strings.TrimSpace(payload.ExternalPageID) == "" || strings.TrimSpace(payload.ArtifactSHA256) == "" || strings.TrimSpace(string(payload.MediaType)) == "" {
+		return "", "", ErrIncompleteManifest
+	}
+
+	if payload.ExternalPageID != channelExternalPageID {
 		return "", "", ErrWrongPage
 	}
 
-	if payload.ArtifactSHA256 != "" && payload.ArtifactSHA256 != approved.ArtifactSHA256 {
+	if payload.ArtifactSHA256 != approved.ArtifactSHA256 {
 		return "", "", ErrArtifactTampered
+	}
+
+	if strings.TrimSpace(payload.ScheduleAt) != "" {
+		schedAt, err := time.Parse(time.RFC3339, strings.TrimSpace(payload.ScheduleAt))
+		if err != nil {
+			return "", "", fmt.Errorf("%w: invalid schedule_at timestamp", ErrIncompleteManifest)
+		}
+		if schedAt.After(time.Now().UTC()) {
+			return "", "", ErrScheduledInFuture
+		}
 	}
 
 	if payload.MediaType == provider.MediaImage && isReel {

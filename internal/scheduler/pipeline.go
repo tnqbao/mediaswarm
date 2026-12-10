@@ -256,17 +256,25 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 	}
 
 	var externalPageID string
-	_ = p.db.QueryRowContext(
-		ctx,
-		`SELECT external_page_id FROM channel_connections WHERE channel_id = ? AND provider = 'facebook' AND status = 'active' LIMIT 1`,
-		wf.ChannelID,
-	).Scan(&externalPageID)
+	if p.publishing != nil {
+		conn, connErr := p.publishing.GetPageByChannel(ctx, wf.ChannelID)
+		if connErr != nil {
+			return fmt.Errorf("resolve destination Facebook Page: %w", connErr)
+		}
+		externalPageID = conn.ExternalPageID
+	}
+
+	var scheduleAt string
+	if wf.NextActionAt != nil {
+		scheduleAt = strings.TrimSpace(*wf.NextActionAt)
+	}
 
 	mediaType := provider.MediaType(cfg.MediaType)
 	finalRev, qc, err := p.production.ProduceAndReview(ctx, t.WorkflowID, production.ContentBrief{
 		ProposalRevisionID: propRevID,
 		ContentMode:        contentMode,
 		ExternalPageID:     externalPageID,
+		ScheduleAt:         scheduleAt,
 		Title:              prop.Topic,
 		Caption:            prop.Angle,
 		Locale:             locale,
@@ -286,9 +294,17 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 	var artPath string
 	_ = p.db.QueryRowContext(ctx, `SELECT storage_key FROM artifacts WHERE revision_id = ? ORDER BY created_at DESC LIMIT 1`, finalRev.ID).Scan(&artPath)
 
+	previewCaption := prop.Angle
+	if externalPageID != "" {
+		previewCaption = fmt.Sprintf("Page: %s\n%s", externalPageID, previewCaption)
+	}
+	if scheduleAt != "" {
+		previewCaption = fmt.Sprintf("Schedule (UTC): %s\n%s", scheduleAt, previewCaption)
+	}
+
 	isVideo := mediaType == provider.MediaTextToVideo || mediaType == provider.MediaImageToVideo
 	wf, _ = p.workflows.GetWorkflow(ctx, t.WorkflowID)
-	return p.approvals.SendFinalPreview(ctx, wf, finalRev, artPath, isVideo, prop.Angle)
+	return p.approvals.SendFinalPreview(ctx, wf, finalRev, artPath, isVideo, previewCaption)
 }
 
 func (p *Pipeline) handlePublish(ctx context.Context, t task.Task) error {
