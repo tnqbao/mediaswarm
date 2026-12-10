@@ -33,8 +33,13 @@ type Service struct {
 	dailyReport   func(ctx context.Context) (string, error)
 	fbLister      PageLister
 	pageConnector PageConnector
+	fbOAuth       FacebookOAuthProvider
+	metaAppID     string
+	metaAppSecret string
+	publicURL     string
 	wizMu         sync.Mutex
 	wizard        *wizardState
+	oauthStates   map[string]time.Time
 }
 
 func NewService(repo *Repository, workflows *workflow.Service, companies *company.Repository, tg *telegram.Client, ownerID int64, logger *slog.Logger) *Service {
@@ -65,6 +70,14 @@ func (s *Service) WithDailyReportProvider(fn func(ctx context.Context) (string, 
 func (s *Service) WithChannelOnboarding(lister PageLister, connector PageConnector) *Service {
 	s.fbLister = lister
 	s.pageConnector = connector
+	return s
+}
+
+func (s *Service) WithFacebookOAuth(appID, appSecret, publicURL string, oauth FacebookOAuthProvider) *Service {
+	s.metaAppID = strings.TrimSpace(appID)
+	s.metaAppSecret = strings.TrimSpace(appSecret)
+	s.publicURL = strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	s.fbOAuth = oauth
 	return s
 }
 
@@ -232,6 +245,7 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 
 	data := strings.TrimSpace(cb.Data)
 	if strings.HasPrefix(data, "cmd:") {
+		s.clearWizard()
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "OK")
 		return s.dispatchCommand(ctx, "/"+strings.TrimPrefix(data, "cmd:"))
 	}
@@ -364,23 +378,36 @@ func mainMenuButtons() [][]telegram.InlineButton {
 	}
 }
 
+func menuOnlyRow() [][]telegram.InlineButton {
+	return [][]telegram.InlineButton{
+		{{Text: "🏠 Về menu", CallbackData: "cmd:start"}},
+	}
+}
+
+func backAndMenuRow(backCallback string) []telegram.InlineButton {
+	return []telegram.InlineButton{
+		{Text: "⬅️ Quay lại", CallbackData: backCallback},
+		{Text: "🏠 Về menu", CallbackData: "cmd:start"},
+	}
+}
+
 func (s *Service) replyDailyReport(ctx context.Context) error {
 	if s.dailyReport == nil {
-		return s.tg.SendMessage(ctx, "⚠️ Chưa bật dịch vụ báo cáo ngày.", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Chưa bật dịch vụ báo cáo ngày.", menuOnlyRow())
 	}
 
 	text, err := s.dailyReport(ctx)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "⚠️ Không tạo được báo cáo hôm nay.", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không tạo được báo cáo hôm nay.", menuOnlyRow())
 	}
 
-	return s.tg.SendMessage(ctx, text, nil)
+	return s.tg.SendMessage(ctx, text, menuOnlyRow())
 }
 
 func (s *Service) replyStatus(ctx context.Context) error {
 	comp, err := s.companies.GetCompany(ctx)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "⚠️ Không lấy được trạng thái hệ thống.", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không lấy được trạng thái hệ thống.", menuOnlyRow())
 	}
 
 	statusLabel := "⏸ Đang tạm dừng"
@@ -408,13 +435,13 @@ func (s *Service) replyStatus(ctx context.Context) error {
 		"🏢 %s\n\n• Trạng thái: %s\n• Kênh đang bật: %d/%d\n• Bài chờ duyệt: %d\n• Múi giờ: %s",
 		comp.Name, statusLabel, enabledCount, len(channels), pendingCount, comp.Timezone,
 	)
-	return s.tg.SendMessage(ctx, text, nil)
+	return s.tg.SendMessage(ctx, text, menuOnlyRow())
 }
 
 func (s *Service) replyPending(ctx context.Context) error {
 	wfs, err := s.workflows.ListWorkflows(ctx, 50)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "⚠️ Không tải được danh sách chờ duyệt.", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không tải được danh sách chờ duyệt.", menuOnlyRow())
 	}
 
 	channels, _ := s.companies.ListChannels(ctx)
@@ -434,26 +461,26 @@ func (s *Service) replyPending(ctx context.Context) error {
 	}
 
 	if len(lines) == 0 {
-		return s.tg.SendMessage(ctx, "✅ Hiện không có bài nào chờ duyệt.", nil)
+		return s.tg.SendMessage(ctx, "✅ Hiện không có bài nào chờ duyệt.", menuOnlyRow())
 	}
 
-	return s.tg.SendMessage(ctx, "⏳ Danh sách chờ duyệt:\n\n"+strings.Join(lines, "\n"), nil)
+	return s.tg.SendMessage(ctx, "⏳ Danh sách chờ duyệt:\n\n"+strings.Join(lines, "\n"), menuOnlyRow())
 }
 
 func (s *Service) updateCompanyStatus(ctx context.Context, status string) error {
 	comp, err := s.companies.GetCompany(ctx)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "⚠️ Hệ thống chưa được khởi tạo.", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Hệ thống chưa được khởi tạo.", menuOnlyRow())
 	}
 
 	if err := s.companies.UpdateStatus(ctx, comp.ID, status); err != nil {
-		return s.tg.SendMessage(ctx, "⚠️ Không cập nhật được trạng thái hệ thống.", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không cập nhật được trạng thái hệ thống.", menuOnlyRow())
 	}
 
 	if status == "running" {
-		return s.tg.SendMessage(ctx, fmt.Sprintf("▶️ %s đã hoạt động trở lại.", comp.Name), nil)
+		return s.tg.SendMessage(ctx, fmt.Sprintf("▶️ %s đã hoạt động trở lại.", comp.Name), menuOnlyRow())
 	}
-	return s.tg.SendMessage(ctx, fmt.Sprintf("⏸ %s đã tạm dừng.", comp.Name), nil)
+	return s.tg.SendMessage(ctx, fmt.Sprintf("⏸ %s đã tạm dừng.", comp.Name), menuOnlyRow())
 }
 
 func formatOwnerActor(ownerID int64) string {

@@ -150,6 +150,7 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 	pipeline := scheduler.NewPipeline(db.SQL(), compRepo, wfSvc, resSvc, agyClient, prodSvc, apprSvc, pubSvc, taskQueue, nil).WithAgents(agentRepo).WithBudgets(budgetRepo)
 	if apprSvc != nil {
 		apprSvc.WithChannelOnboarding(fbClient, pubSvc)
+		apprSvc.WithFacebookOAuth(cfg.MetaAppID, cfg.MetaAppSecret, cfg.PublicURL, fbClient)
 		apprSvc.WithDailyReportProvider(func(rctx context.Context) (string, error) {
 			rep, rerr := repSvc.BuildDailyReport(rctx, reporting.ReportTypeDailySummary, "", "")
 			if rerr != nil {
@@ -198,6 +199,9 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 
 	srv := server.New(cfg.HTTPAddr, cfg.AdminToken, db, logger, compCtrl, wfCtrl, pubCtrl, opsCtrl, agentCtrl, budgetCtrl, repCtrl, analyticsCtrl)
 	srv.MountAdmin(cfg.AdminToken, museCtrl)
+	if apprSvc != nil {
+		srv.MountPublicAPI(apprSvc)
+	}
 	serveErr := srv.Start(ctx)
 
 	stop()

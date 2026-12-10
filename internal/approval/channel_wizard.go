@@ -2,12 +2,16 @@ package approval
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/provider/facebook"
 	"github.com/tnqbao/mediaswarm/internal/provider/telegram"
@@ -20,6 +24,114 @@ type PageLister interface {
 
 type PageConnector interface {
 	ConnectPage(ctx context.Context, input publishing.ConnectPageInput) (publishing.PageConnection, error)
+}
+
+type FacebookOAuthProvider interface {
+	BuildOAuthURL(appID, redirectURI, state string) string
+	ExchangeOAuthCode(ctx context.Context, appID, appSecret, redirectURI, code string) (string, error)
+}
+
+// RegisterRoutes mounts the public Facebook OAuth redirect callback under /api/v1.
+func (s *Service) RegisterRoutes(api *gin.RouterGroup) {
+	api.GET("/oauth/facebook/callback", s.handleFacebookOAuthCallback)
+}
+
+func (s *Service) oauthConfigured() bool {
+	return s.fbOAuth != nil && s.metaAppID != "" && s.metaAppSecret != "" && s.publicURL != ""
+}
+
+func (s *Service) oauthRedirectURI() string {
+	return s.publicURL + "/api/v1/oauth/facebook/callback"
+}
+
+func (s *Service) issueOAuthState() string {
+	var buf [16]byte
+	_, _ = rand.Read(buf[:])
+	state := hex.EncodeToString(buf[:])
+
+	now := time.Now().UTC()
+	s.wizMu.Lock()
+	if s.oauthStates == nil {
+		s.oauthStates = make(map[string]time.Time)
+	}
+	for k, exp := range s.oauthStates {
+		if now.After(exp) {
+			delete(s.oauthStates, k)
+		}
+	}
+	s.oauthStates[state] = now.Add(10 * time.Minute)
+	s.wizMu.Unlock()
+	return state
+}
+
+func (s *Service) consumeOAuthState(state string) bool {
+	s.wizMu.Lock()
+	defer s.wizMu.Unlock()
+	exp, ok := s.oauthStates[state]
+	if !ok {
+		return false
+	}
+	delete(s.oauthStates, state)
+	return time.Now().UTC().Before(exp)
+}
+
+func (s *Service) handleFacebookOAuthCallback(c *gin.Context) {
+	if !s.oauthConfigured() || s.fbLister == nil {
+		c.Data(http.StatusServiceUnavailable, "text/html; charset=utf-8", []byte("<h3>MediaSwarm: Facebook OAuth chưa được cấu hình.</h3>"))
+		return
+	}
+
+	if errMsg := strings.TrimSpace(c.Query("error_description")); errMsg != "" {
+		c.Data(http.StatusBadRequest, "text/html; charset=utf-8", []byte("<h3>Đăng nhập Facebook đã bị hủy hoặc thất bại. Bạn có thể đóng cửa sổ này và quay lại Telegram.</h3>"))
+		return
+	}
+
+	state := strings.TrimSpace(c.Query("state"))
+	code := strings.TrimSpace(c.Query("code"))
+	if state == "" || code == "" || !s.consumeOAuthState(state) {
+		c.Data(http.StatusBadRequest, "text/html; charset=utf-8", []byte("<h3>Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng quay lại Telegram và bấm Đăng nhập Facebook lại.</h3>"))
+		return
+	}
+
+	userToken, err := s.fbOAuth.ExchangeOAuthCode(c.Request.Context(), s.metaAppID, s.metaAppSecret, s.oauthRedirectURI(), code)
+	if err != nil {
+		s.logger.Warn("facebook oauth code exchange failed", "error", err)
+		c.Data(http.StatusBadGateway, "text/html; charset=utf-8", []byte("<h3>Không lấy được token từ Facebook. Vui lòng thử lại hoặc dùng cách nhập Access Token thủ công trên Telegram.</h3>"))
+		return
+	}
+
+	pages, err := s.fbLister.ListManagedPages(c.Request.Context(), userToken)
+	if err != nil {
+		s.logger.Warn("facebook oauth list pages failed", "error", err)
+		c.Data(http.StatusBadGateway, "text/html; charset=utf-8", []byte("<h3>Đã đăng nhập nhưng không lấy được danh sách Facebook Page. Vui lòng kiểm tra quyền pages_show_list của App.</h3>"))
+		return
+	}
+
+	if err := s.sendPagePicker(c.Request.Context(), pages); err != nil {
+		s.logger.Warn("send telegram page picker after oauth failed", "error", err)
+	}
+
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte("<h3>✅ Đăng nhập Facebook thành công!</h3><p>Bạn có thể đóng cửa sổ này và quay lại Telegram để chọn Page.</p>"))
+}
+
+func (s *Service) sendPagePicker(ctx context.Context, pages []facebook.ManagedPage) error {
+	if len(pages) == 0 {
+		s.clearWizard()
+		return s.tg.SendMessage(ctx, "⚠️ Tài khoản này chưa quản lý Facebook Page nào.", [][]telegram.InlineButton{backAndMenuRow("ch:add_fb")})
+	}
+
+	s.setWizard(wizardState{step: "add_fb_pick_page", pages: pages})
+	var rows [][]telegram.InlineButton
+	for i, p := range pages {
+		if i >= 20 {
+			break
+		}
+		rows = append(rows, []telegram.InlineButton{
+			{Text: fmt.Sprintf("📘 %s", p.Name), CallbackData: fmt.Sprintf("ch:pick_page:%d", i)},
+		})
+	}
+	rows = append(rows, backAndMenuRow("ch:add_fb"))
+	return s.tg.SendMessage(ctx, fmt.Sprintf("📘 Bước 3/4 — Tìm thấy %d Page. Chọn Page bạn muốn thêm:", len(pages)), rows)
 }
 
 type wizardState struct {
@@ -95,14 +207,18 @@ func (s *Service) replyChannels(ctx context.Context) error {
 	rows = append(rows, []telegram.InlineButton{
 		{Text: "➕ Thêm kênh mới", CallbackData: "ch:add"},
 	})
+	rows = append(rows, []telegram.InlineButton{
+		{Text: "🏠 Về menu", CallbackData: "cmd:start"},
+	})
 
 	return s.tg.SendMessage(ctx, b.String(), rows)
 }
 
 func (s *Service) replyChannelDetail(ctx context.Context, channelID string) error {
+	s.clearWizard()
 	ch, err := s.companies.GetChannel(ctx, channelID)
 	if err != nil {
-		return s.tg.SendMessage(ctx, "⚠️ Không tìm thấy kênh này.", nil)
+		return s.tg.SendMessage(ctx, "⚠️ Không tìm thấy kênh này.", [][]telegram.InlineButton{backAndMenuRow("cmd:channels")})
 	}
 
 	status := "⏸ Đang tắt"
@@ -112,9 +228,11 @@ func (s *Service) replyChannelDetail(ctx context.Context, channelID string) erro
 		toggleLabel = "⏸ Tắt kênh"
 	}
 
-	mode := "Tin tức (RSS)"
+	mode := "Tin tức (AI tự tìm web)"
 	if ch.Config.ContentMode == company.ContentModeCreative {
-		mode = "Sáng tạo (Không cần RSS)"
+		mode = "Sáng tạo (AI tự viết)"
+	} else if len(ch.Config.SourceURLs) > 0 {
+		mode = "Tin tức (RSS)"
 	}
 
 	sched := "Đăng ngay sau khi duyệt"
@@ -145,9 +263,7 @@ func (s *Service) replyChannelDetail(ctx context.Context, channelID string) erro
 			{Text: toggleLabel, CallbackData: "ch:toggle:" + ch.ID},
 			{Text: "🗑 Xóa kênh", CallbackData: "ch:del_ask:" + ch.ID},
 		},
-		{
-			{Text: "⬅️ Quay lại danh sách kênh", CallbackData: "cmd:channels"},
-		},
+		backAndMenuRow("cmd:channels"),
 	}
 
 	return s.tg.SendMessage(ctx, text, rows)
@@ -156,15 +272,14 @@ func (s *Service) replyChannelDetail(ctx context.Context, channelID string) erro
 func (s *Service) handleChannelCallback(ctx context.Context, cb *telegram.CallbackQuery, data string) error {
 	switch {
 	case data == "ch:add":
+		s.clearWizard()
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Chọn nền tảng")
 		rows := [][]telegram.InlineButton{
 			{
 				{Text: "📘 Facebook", CallbackData: "ch:add_fb"},
 				{Text: "🎵 TikTok (Sắp ra mắt)", CallbackData: "ch:add_tiktok"},
 			},
-			{
-				{Text: "⬅️ Hủy", CallbackData: "cmd:channels"},
-			},
+			backAndMenuRow("cmd:channels"),
 		}
 		return s.tg.SendMessage(ctx, "➕ THÊM KÊNH MỚI — Bước 1/4\n\nChọn nền tảng bạn muốn kết nối:", rows)
 
@@ -173,12 +288,44 @@ func (s *Service) handleChannelCallback(ctx context.Context, cb *telegram.Callba
 		return nil
 
 	case data == "ch:add_fb":
+		s.clearWizard()
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Chọn cách kết nối Facebook")
+		if s.fbLister == nil || s.pageConnector == nil {
+			return s.tg.SendMessage(ctx, "⚠️ Chưa cấu hình dịch vụ kết nối Facebook.", [][]telegram.InlineButton{backAndMenuRow("ch:add")})
+		}
+		var rows [][]telegram.InlineButton
+		if s.oauthConfigured() {
+			state := s.issueOAuthState()
+			oauthURL := s.fbOAuth.BuildOAuthURL(s.metaAppID, s.oauthRedirectURI(), state)
+			rows = append(rows, []telegram.InlineButton{
+				{Text: "🔐 Đăng nhập Facebook (App MediaSwarm)", URL: oauthURL},
+			})
+		} else {
+			rows = append(rows, []telegram.InlineButton{
+				{Text: "🔐 Đăng nhập Facebook (App MediaSwarm)", CallbackData: "ch:add_fb_oauth_help"},
+			})
+		}
+		rows = append(rows,
+			[]telegram.InlineButton{{Text: "🔑 Nhập Access Token thủ công", CallbackData: "ch:add_fb_manual"}},
+			backAndMenuRow("ch:add"),
+		)
+		return s.tg.SendMessage(ctx, "📘 THÊM KÊNH FACEBOOK — Bước 2/4\n\nChọn cách kết nối tài khoản Facebook của bạn:\n• **Đăng nhập Facebook**: mở cửa sổ đăng nhập qua App MediaSwarm để tự lấy danh sách Page.\n• **Nhập Access Token thủ công**: dán User Access Token trực tiếp.", rows)
+
+	case data == "ch:add_fb_oauth_help":
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Cần cấu hình OAuth trong env")
+		rows := [][]telegram.InlineButton{
+			{{Text: "🔑 Nhập Access Token thủ công", CallbackData: "ch:add_fb_manual"}},
+			backAndMenuRow("ch:add_fb"),
+		}
+		return s.tg.SendMessage(ctx, "⚙️ Để dùng popup **Đăng nhập Facebook**, cần cấu hình đủ 3 biến trong `~/.config/mediaswarm/env`:\n• `MEDIASWARM_META_APP_ID`\n• `MEDIASWARM_META_APP_SECRET`\n• `MEDIASWARM_PUBLIC_URL` (domain HTTPS trỏ vào VPS, và thêm `<PUBLIC_URL>/api/v1/oauth/facebook/callback` vào Valid OAuth Redirect URIs trên Meta App)\n\nTrong lúc chưa bật OAuth, bạn có thể bấm **🔑 Nhập Access Token thủ công** bên dưới.", rows)
+
+	case data == "ch:add_fb_manual":
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Nhập User Access Token")
 		if s.fbLister == nil || s.pageConnector == nil {
-			return s.tg.SendMessage(ctx, "⚠️ Chưa cấu hình dịch vụ kết nối Facebook.", nil)
+			return s.tg.SendMessage(ctx, "⚠️ Chưa cấu hình dịch vụ kết nối Facebook.", [][]telegram.InlineButton{backAndMenuRow("ch:add_fb")})
 		}
 		s.setWizard(wizardState{step: "add_fb_token"})
-		return s.tg.SendMessage(ctx, "🔑 THÊM KÊNH — Bước 2/4\n\nGửi **Facebook User Access Token** của bạn vào đây để lấy danh sách Page.\n\n(Gõ /cancel để hủy. Token chỉ dùng 1 lần để lấy Page, không lưu dạng rõ.)", nil)
+		return s.tg.SendMessage(ctx, "🔑 THÊM KÊNH — Bước 2/4\n\nGửi **Facebook User Access Token** của bạn vào đây để lấy danh sách Page.\n\n(Token chỉ dùng 1 lần để lấy Page, không lưu dạng rõ.)", [][]telegram.InlineButton{backAndMenuRow("ch:add_fb")})
 
 	case strings.HasPrefix(data, "ch:pick_page:"):
 		idx, err := strconv.Atoi(strings.TrimPrefix(data, "ch:pick_page:"))
@@ -222,7 +369,7 @@ func (s *Service) handleChannelCallback(ctx context.Context, cb *telegram.Callba
 		}
 
 		s.setWizard(wizardState{step: "add_channel_idea", channelID: ch.ID})
-		return s.tg.SendMessage(ctx, fmt.Sprintf("✅ Đã kết nối Page **%s**!\n\n📝 Bước 4/4 — Nhập mô tả / Idea nội dung cho kênh này (vd: Tâm sự đêm khuya, giọng văn nhẹ nhàng, sâu lắng):", page.Name), nil)
+		return s.tg.SendMessage(ctx, fmt.Sprintf("✅ Đã kết nối Page **%s**!\n\n📝 Bước 4/4 — Nhập mô tả / Idea nội dung cho kênh này (vd: Tâm sự đêm khuya, giọng văn nhẹ nhàng, sâu lắng):", page.Name), [][]telegram.InlineButton{backAndMenuRow("ch:view:" + ch.ID)})
 
 	case strings.HasPrefix(data, "ch:view:"):
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "OK")
@@ -261,19 +408,19 @@ func (s *Service) handleChannelCallback(ctx context.Context, cb *telegram.Callba
 		chID := strings.TrimPrefix(data, "ch:edit_idea:")
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Nhập mô tả mới")
 		s.setWizard(wizardState{step: "edit_idea", channelID: chID})
-		return s.tg.SendMessage(ctx, "✏️ Nhập mô tả / Idea mới cho kênh (gõ /cancel để hủy):", nil)
+		return s.tg.SendMessage(ctx, "✏️ Nhập mô tả / Idea mới cho kênh:", [][]telegram.InlineButton{backAndMenuRow("ch:view:" + chID)})
 
 	case strings.HasPrefix(data, "ch:edit_target:"):
 		chID := strings.TrimPrefix(data, "ch:edit_target:")
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Nhập số bài/ngày")
 		s.setWizard(wizardState{step: "edit_target", channelID: chID})
-		return s.tg.SendMessage(ctx, "🔢 Nhập số bài viết mỗi ngày (vd: 1, 2 hoặc 3 — gõ /cancel để hủy):", nil)
+		return s.tg.SendMessage(ctx, "🔢 Nhập số bài viết mỗi ngày (vd: 1, 2 hoặc 3):", [][]telegram.InlineButton{backAndMenuRow("ch:view:" + chID)})
 
 	case strings.HasPrefix(data, "ch:edit_sched:"):
 		chID := strings.TrimPrefix(data, "ch:edit_sched:")
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Nhập lịch đăng")
 		s.setWizard(wizardState{step: "edit_sched", channelID: chID})
-		return s.tg.SendMessage(ctx, "⏰ Nhập giờ đăng bài theo giờ Việt Nam (vd: `09:00, 21:00`) hoặc gõ `ngay` để đăng ngay sau khi duyệt:", nil)
+		return s.tg.SendMessage(ctx, "⏰ Nhập giờ đăng bài theo giờ Việt Nam (vd: `09:00, 21:00`) hoặc gõ `ngay` để đăng ngay sau khi duyệt:", [][]telegram.InlineButton{backAndMenuRow("ch:view:" + chID)})
 
 	case strings.HasPrefix(data, "ch:del_ask:"):
 		chID := strings.TrimPrefix(data, "ch:del_ask:")
@@ -284,10 +431,8 @@ func (s *Service) handleChannelCallback(ctx context.Context, cb *telegram.Callba
 		}
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Xác nhận xóa?")
 		rows := [][]telegram.InlineButton{
-			{
-				{Text: "🗑 Xác nhận xóa", CallbackData: "ch:del_yes:" + chID},
-				{Text: "⬅️ Hủy", CallbackData: "ch:view:" + chID},
-			},
+			{{Text: "🗑 Xác nhận xóa", CallbackData: "ch:del_yes:" + chID}},
+			backAndMenuRow("ch:view:" + chID),
 		}
 		return s.tg.SendMessage(ctx, fmt.Sprintf("⚠️ Bạn chắc chắn muốn xóa kênh **%s** khỏi hệ thống?", channelLabel(ch)), rows)
 
@@ -319,25 +464,9 @@ func (s *Service) handleWizardText(ctx context.Context, text string) (bool, erro
 	case "add_fb_token":
 		pages, err := s.fbLister.ListManagedPages(ctx, text)
 		if err != nil {
-			return true, s.tg.SendMessage(ctx, "⚠️ Token không hợp lệ hoặc không lấy được danh sách Page. Vui lòng gửi lại hoặc gõ /cancel.", nil)
+			return true, s.tg.SendMessage(ctx, "⚠️ Token không hợp lệ hoặc không lấy được danh sách Page. Vui lòng gửi lại:", [][]telegram.InlineButton{backAndMenuRow("ch:add_fb")})
 		}
-		if len(pages) == 0 {
-			s.clearWizard()
-			return true, s.tg.SendMessage(ctx, "⚠️ Tài khoản này chưa quản lý Facebook Page nào.", nil)
-		}
-
-		s.setWizard(wizardState{step: "add_fb_pick_page", pages: pages})
-		var rows [][]telegram.InlineButton
-		for i, p := range pages {
-			if i >= 20 {
-				break
-			}
-			rows = append(rows, []telegram.InlineButton{
-				{Text: fmt.Sprintf("📘 %s", p.Name), CallbackData: fmt.Sprintf("ch:pick_page:%d", i)},
-			})
-		}
-		rows = append(rows, []telegram.InlineButton{{Text: "⬅️ Hủy", CallbackData: "cmd:channels"}})
-		return true, s.tg.SendMessage(ctx, fmt.Sprintf("📘 Bước 3/4 — Tìm thấy %d Page. Chọn Page bạn muốn thêm:", len(pages)), rows)
+		return true, s.sendPagePicker(ctx, pages)
 
 	case "add_channel_idea", "edit_idea":
 		idea := strings.TrimSpace(text)
