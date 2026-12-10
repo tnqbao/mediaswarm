@@ -16,6 +16,8 @@ type Config struct {
 	DBPath           string
 	MasterKeyFile    string
 	AgyBin           string
+	AgyModel         string
+	AgyEffort        string
 	ChromeBin        string
 	FFmpegBin        string
 	FFprobeBin       string
@@ -86,6 +88,8 @@ func Load() (*Config, error) {
 		DBPath:           envString("MEDIASWARM_DB_PATH", filepath.Join(dataDir, "mediaswarm.db")),
 		MasterKeyFile:    envString("MEDIASWARM_MASTER_KEY_FILE", ""),
 		AgyBin:           envString("MEDIASWARM_AGY_BIN", "agy"),
+		AgyModel:         envString("MEDIASWARM_AGY_MODEL", ""),
+		AgyEffort:        strings.ToLower(envString("MEDIASWARM_AGY_EFFORT", "")),
 		ChromeBin:        envString("MEDIASWARM_CHROME_BIN", ""),
 		FFmpegBin:        envString("MEDIASWARM_FFMPEG_BIN", "ffmpeg"),
 		FFprobeBin:       envString("MEDIASWARM_FFPROBE_BIN", "ffprobe"),
@@ -139,6 +143,12 @@ func (c *Config) Validate() error {
 
 	if c.MaxStageAttempts < 1 || c.MaxQCRevisions < 1 {
 		return fmt.Errorf("retry and revision limits must be at least 1")
+	}
+
+	switch c.AgyEffort {
+	case "", "none", "low", "medium", "high", "xhigh", "max":
+	default:
+		return fmt.Errorf("MEDIASWARM_AGY_EFFORT must be one of none, low, medium, high, xhigh, max")
 	}
 
 	return nil
