@@ -290,6 +290,23 @@ func (r *Repository) UpdatePublicationResult(ctx context.Context, pubID, attempt
 	return tx.Commit()
 }
 
+func (r *Repository) GetPublicationByWorkflow(ctx context.Context, workflowID string) (Publication, error) {
+	var pubID string
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT id FROM publications WHERE workflow_id = ? ORDER BY rowid DESC LIMIT 1`,
+		workflowID,
+	).Scan(&pubID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Publication{}, ErrNotFound
+	}
+	if err != nil {
+		return Publication{}, fmt.Errorf("lookup publication by workflow: %w", err)
+	}
+
+	return r.GetPublication(ctx, pubID)
+}
+
 func (r *Repository) GetPublication(ctx context.Context, pubID string) (Publication, error) {
 	var pub Publication
 	var remoteRaw string

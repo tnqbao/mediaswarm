@@ -133,6 +133,24 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 	return pub, nil
 }
 
+func (s *Service) ReconcileByWorkflow(ctx context.Context, workflowID string) (Publication, error) {
+	pub, err := s.repo.GetPublicationByWorkflow(ctx, workflowID)
+	if err != nil {
+		return Publication{}, err
+	}
+
+	return s.ReconcilePublication(ctx, pub.ID)
+}
+
+func (s *Service) CollectInsightsByWorkflow(ctx context.Context, workflowID string) ([]InsightRecord, error) {
+	pub, err := s.repo.GetPublicationByWorkflow(ctx, workflowID)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.CollectInsights(ctx, pub.ID)
+}
+
 func (s *Service) ReconcilePublication(ctx context.Context, publicationID string) (Publication, error) {
 	pub, err := s.repo.GetPublication(ctx, publicationID)
 	if err != nil {

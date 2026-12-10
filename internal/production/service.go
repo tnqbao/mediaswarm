@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/tnqbao/mediaswarm/internal/media/ffmpeg"
 	"github.com/tnqbao/mediaswarm/internal/provider"
 	"github.com/tnqbao/mediaswarm/internal/workflow"
@@ -89,10 +88,11 @@ func (s *Service) ProduceAndReview(ctx context.Context, workflowID string, brief
 		return workflow.Revision{}, QualityReport{}, err
 	}
 
+	stableReqID := fmt.Sprintf("gen:%s:%s:%s", wf.ID, brief.ProposalRevisionID, brief.MediaType)
 	job, err := s.media.Submit(ctx, provider.GenerationRequest{
 		WorkflowID:      wf.ID,
 		RevisionID:      brief.ProposalRevisionID,
-		ClientRequestID: uuid.NewString(),
+		ClientRequestID: stableReqID,
 		Type:            brief.MediaType,
 		Prompt:          brief.Prompt,
 		Locale:          brief.Locale,
