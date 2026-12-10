@@ -453,7 +453,7 @@ func appendRevisionGuidance(prompt string, prevTopics []string, lastDecision, la
 	} else if lastDecision == "revise" {
 		_, cleanFB := extractFeedbackRef(lastFeedback)
 		if fb := strings.TrimSpace(cleanFB); fb != "" {
-			b.WriteString("\n\nIMPORTANT — OWNER REVISION FEEDBACK: Keep the SAME core topic/story (do NOT switch to a completely different article unless asked). Revise the previous draft strictly according to the owner's feedback below:")
+			b.WriteString("\n\nIMPORTANT — OWNER REVISION FEEDBACK: Keep the SAME core topic/story (do NOT switch to a completely different article unless asked). Revise the previous draft strictly according to the owner's feedback below (if the owner requests a different language, override the channel's default Locale):")
 			fmt.Fprintf(&b, "\nOwner feedback: %s", fb)
 			if prevDraft != nil {
 				fmt.Fprintf(&b, "\nPrevious title: %s\nPrevious caption: %s\nPrevious image_prompt: %s", prevDraft.Title, prevDraft.Caption, prevDraft.ImagePrompt)
