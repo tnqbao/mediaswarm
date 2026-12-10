@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -248,9 +251,17 @@ func (s *Service) replyChannelDetail(ctx context.Context, channelID string) erro
 		idea = ch.Topic
 	}
 
+	styleRefStatus := "Chưa đặt"
+	if strings.TrimSpace(ch.Config.StyleRefPath) != "" {
+		styleRefStatus = "Đã lưu"
+		if note := strings.TrimSpace(ch.Config.StyleRefNote); note != "" {
+			styleRefStatus += " (" + note + ")"
+		}
+	}
+
 	text := fmt.Sprintf(
-		"📺 %s\n\n• Trạng thái: %s\n• Chủ đề / Idea: %s\n• Chế độ: %s\n• Số bài/ngày: %d bài\n• Lịch đăng: %s",
-		channelLabel(ch), status, idea, mode, ch.DailyTarget, sched,
+		"📺 %s\n\n• Trạng thái: %s\n• Chủ đề / Idea: %s\n• Chế độ: %s\n• Số bài/ngày: %d bài\n• Lịch đăng: %s\n• Ảnh/Video mẫu (Style): %s",
+		channelLabel(ch), status, idea, mode, ch.DailyTarget, sched, styleRefStatus,
 	)
 
 	rows := [][]telegram.InlineButton{
@@ -259,14 +270,17 @@ func (s *Service) replyChannelDetail(ctx context.Context, channelID string) erro
 		},
 		{
 			{Text: "✏️ Sửa mô tả / Idea", CallbackData: "ch:edit_idea:" + ch.ID},
+			{Text: "🖼 Ảnh/Video mẫu", CallbackData: "ch:edit_style:" + ch.ID},
+		},
+		{
 			{Text: "🔢 Số bài/ngày", CallbackData: "ch:edit_target:" + ch.ID},
-		},
-		{
 			{Text: "⏰ Lên lịch đăng", CallbackData: "ch:edit_sched:" + ch.ID},
-			{Text: "🔄 Đổi chế độ", CallbackData: "ch:toggle_mode:" + ch.ID},
 		},
 		{
+			{Text: "🔄 Đổi chế độ", CallbackData: "ch:toggle_mode:" + ch.ID},
 			{Text: toggleLabel, CallbackData: "ch:toggle:" + ch.ID},
+		},
+		{
 			{Text: "🗑 Xóa kênh", CallbackData: "ch:del_ask:" + ch.ID},
 		},
 		backAndMenuRow("cmd:channels"),
@@ -434,6 +448,12 @@ func (s *Service) handleChannelCallback(ctx context.Context, cb *telegram.Callba
 		s.setWizard(wizardState{step: "edit_idea", channelID: chID})
 		return s.tg.SendMessage(ctx, "✏️ Nhập mô tả / Idea mới cho kênh:", [][]telegram.InlineButton{backAndMenuRow("ch:view:" + chID)})
 
+	case strings.HasPrefix(data, "ch:edit_style:"):
+		chID := strings.TrimPrefix(data, "ch:edit_style:")
+		_ = s.tg.AnswerCallback(ctx, cb.ID, "Gửi ảnh/video mẫu")
+		s.setWizard(wizardState{step: "edit_style", channelID: chID})
+		return s.tg.SendMessage(ctx, "🖼 Gửi **1 ảnh hoặc video mẫu** (có thể kèm chú thích style, vd: \"Tone màu tối điện ảnh, ánh sáng mờ ảo\") để dùng làm reference mỗi khi AI tạo ảnh cho kênh này.\n\nHoặc gõ `xoa` để bỏ ảnh mẫu hiện tại:", [][]telegram.InlineButton{backAndMenuRow("ch:view:" + chID)})
+
 	case strings.HasPrefix(data, "ch:edit_target:"):
 		chID := strings.TrimPrefix(data, "ch:edit_target:")
 		_ = s.tg.AnswerCallback(ctx, cb.ID, "Nhập số bài/ngày")
@@ -473,24 +493,68 @@ func (s *Service) handleChannelCallback(ctx context.Context, cb *telegram.Callba
 	return nil
 }
 
-func (s *Service) handleWizardText(ctx context.Context, text string) (bool, error) {
+func (s *Service) handleWizardMessage(ctx context.Context, msg *telegram.Message) (bool, error) {
 	wiz := s.getWizard()
 	if wiz == nil {
 		return false, nil
 	}
 
-	if strings.EqualFold(strings.TrimSpace(text), "/cancel") {
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		text = strings.TrimSpace(msg.Caption)
+	}
+
+	if strings.EqualFold(text, "/cancel") {
 		s.clearWizard()
-		return true, s.tg.SendMessage(ctx, "Đã hủy thao tác.", nil)
+		return true, s.tg.SendMessage(ctx, "Đã hủy thao tác.", menuOnlyRow())
 	}
 
 	switch wiz.step {
-	case "approval_feedback":
-		feedback := strings.TrimSpace(text)
-		if feedback == "" {
-			return true, s.tg.SendMessage(ctx, "⚠️ Vui lòng nhập nội dung góp ý (hoặc bấm Về menu để hủy):", menuOnlyRow())
+	case "edit_style":
+		ch, err := s.companies.GetChannel(ctx, wiz.channelID)
+		if err != nil {
+			s.clearWizard()
+			return true, s.tg.SendMessage(ctx, "⚠️ Không tìm thấy kênh.", menuOnlyRow())
 		}
-		target, wf, err := s.repo.ConsumeAndApproveWithReason(ctx, wiz.callbackID, wiz.actor, feedback)
+		cfg := ch.Config
+		if strings.EqualFold(text, "xoa") || strings.EqualFold(text, "clear") {
+			cfg.StyleRefPath = ""
+			cfg.StyleRefNote = ""
+			if _, err := s.companies.UpdateChannel(ctx, ch.ID, company.UpdateChannelInput{Config: &cfg}); err != nil {
+				return true, s.tg.SendMessage(ctx, "⚠️ Xóa ảnh mẫu thất bại: "+err.Error(), [][]telegram.InlineButton{backAndMenuRow("ch:view:" + ch.ID)})
+			}
+			s.clearWizard()
+			return true, s.replyChannelDetail(ctx, ch.ID)
+		}
+
+		refPath, err := s.downloadReferenceMedia(ctx, msg, "chref_"+ch.ID)
+		if err != nil {
+			return true, s.tg.SendMessage(ctx, "⚠️ Vui lòng gửi **1 ảnh hoặc video** (hoặc gõ `xoa` để bỏ mẫu cũ):", [][]telegram.InlineButton{backAndMenuRow("ch:view:" + ch.ID)})
+		}
+		cfg.StyleRefPath = refPath
+		cfg.StyleRefNote = text
+		if _, err := s.companies.UpdateChannel(ctx, ch.ID, company.UpdateChannelInput{Config: &cfg}); err != nil {
+			return true, s.tg.SendMessage(ctx, "⚠️ Lưu ảnh mẫu thất bại: "+err.Error(), [][]telegram.InlineButton{backAndMenuRow("ch:view:" + ch.ID)})
+		}
+		s.clearWizard()
+		return true, s.replyChannelDetail(ctx, ch.ID)
+
+	case "approval_feedback":
+		refPath, _ := s.downloadReferenceMedia(ctx, msg, "fbref")
+		feedback := text
+		if feedback == "" && refPath == "" {
+			return true, s.tg.SendMessage(ctx, "⚠️ Vui lòng nhập nội dung góp ý hoặc gửi ảnh/video mẫu (hoặc bấm Về menu để hủy):", menuOnlyRow())
+		}
+
+		storedReason := feedback
+		if refPath != "" {
+			if storedReason == "" {
+				storedReason = "Tạo lại theo đúng phong cách của ảnh/video mẫu đính kèm."
+			}
+			storedReason = fmt.Sprintf("[REF_MEDIA:%s] %s", refPath, storedReason)
+		}
+
+		target, wf, err := s.repo.ConsumeAndApproveWithReason(ctx, wiz.callbackID, wiz.actor, storedReason)
 		s.clearWizard()
 		if err != nil {
 			return true, s.tg.SendMessage(ctx, "⚠️ Không thể gửi góp ý: bài viết đã được xử lý hoặc phiên đã hết hạn.", menuOnlyRow())
@@ -503,11 +567,19 @@ func (s *Service) handleWizardText(ctx context.Context, text string) (bool, erro
 		if chLabel != "" {
 			chSuffix = " cho kênh " + chLabel
 		}
+		refNote := ""
+		if refPath != "" {
+			refNote = "\n🖼 Đã đính kèm ảnh/video mẫu làm style reference."
+		}
+		displayFeedback := feedback
+		if displayFeedback == "" {
+			displayFeedback = "(Theo ảnh/video mẫu đính kèm)"
+		}
 		actionNote := "AI đang chỉnh sửa lại nội dung theo đúng góp ý của bạn và sẽ gửi duyệt lại ngay."
 		if target.Gate == "gate2" {
-			actionNote = "Hệ thống đang tạo lại ảnh/bản hoàn chỉnh theo đúng góp ý của bạn và sẽ gửi duyệt lại ngay."
+			actionNote = "Hệ thống đang xử lý lại bản hoàn chỉnh theo đúng góp ý của bạn và sẽ gửi duyệt lại ngay."
 		}
-		return true, s.tg.SendMessage(ctx, fmt.Sprintf("💬 Đã nhận góp ý%s:\n\"%s\"\n\n%s", chSuffix, feedback, actionNote), nil)
+		return true, s.tg.SendMessage(ctx, fmt.Sprintf("💬 Đã nhận góp ý%s:\n\"%s\"%s\n\n%s", chSuffix, displayFeedback, refNote, actionNote), nil)
 
 	case "add_fb_token":
 		pages, err := s.fbLister.ListManagedPages(ctx, text)
@@ -591,4 +663,68 @@ func makeChannelKey(name, pageID string) string {
 		return "fb-" + suffix
 	}
 	return slug + "-" + suffix
+}
+
+func (s *Service) downloadReferenceMedia(ctx context.Context, msg *telegram.Message, prefix string) (string, error) {
+	if msg == nil {
+		return "", fmt.Errorf("nil message")
+	}
+
+	var fileID string
+	isVideo := false
+
+	if len(msg.Photo) > 0 {
+		fileID = msg.Photo[len(msg.Photo)-1].FileID
+	} else if msg.Video != nil && msg.Video.FileID != "" {
+		fileID = msg.Video.FileID
+		isVideo = true
+	} else if msg.Document != nil && msg.Document.FileID != "" {
+		mime := strings.ToLower(msg.Document.MimeType)
+		if strings.HasPrefix(mime, "image/") {
+			fileID = msg.Document.FileID
+		} else if strings.HasPrefix(mime, "video/") {
+			fileID = msg.Document.FileID
+			isVideo = true
+		}
+	}
+
+	if fileID == "" {
+		return "", fmt.Errorf("no image or video attached")
+	}
+
+	baseDir := s.dataDir
+	if baseDir == "" {
+		baseDir = os.TempDir()
+	}
+	refDir := filepath.Join(baseDir, "references")
+	savedPath, err := s.tg.DownloadFile(ctx, fileID, refDir, prefix)
+	if err != nil {
+		return "", err
+	}
+
+	if isVideo {
+		if framePath, fErr := extractVideoKeyframe(ctx, s.ffmpegBin, savedPath); fErr == nil {
+			return framePath, nil
+		}
+	}
+
+	return savedPath, nil
+}
+
+func extractVideoKeyframe(ctx context.Context, ffmpegBin, videoPath string) (string, error) {
+	if ffmpegBin == "" {
+		ffmpegBin = "ffmpeg"
+	}
+	framePath := strings.TrimSuffix(videoPath, filepath.Ext(videoPath)) + "_frame.png"
+	cmd := exec.CommandContext(ctx, ffmpegBin, "-y", "-ss", "00:00:01", "-i", videoPath, "-vframes", "1", framePath)
+	if err := cmd.Run(); err != nil {
+		cmd0 := exec.CommandContext(ctx, ffmpegBin, "-y", "-i", videoPath, "-vframes", "1", framePath)
+		if err2 := cmd0.Run(); err2 != nil {
+			return "", err2
+		}
+	}
+	if st, err := os.Stat(framePath); err != nil || st.Size() == 0 {
+		return "", fmt.Errorf("extracted keyframe missing or empty")
+	}
+	return framePath, nil
 }

@@ -35,6 +35,7 @@ type ContentBrief struct {
 	MediaType          provider.MediaType `json:"media_type"`
 	MediaOrigin        string             `json:"media_origin,omitempty"`
 	SourceImageURL     string             `json:"source_image_url,omitempty"`
+	ReferencePath      string             `json:"reference_path,omitempty"`
 	ReuseArtifactPath  string             `json:"-"`
 	AspectRatio        string             `json:"aspect_ratio,omitempty"`
 	Prompt             string             `json:"prompt"`
@@ -288,6 +289,7 @@ func (s *Service) executeOrResumeGeneration(ctx context.Context, workflowID stri
 		ClientRequestID: stableReqID,
 		Type:            brief.MediaType,
 		Prompt:          brief.Prompt,
+		ReferencePath:   brief.ReferencePath,
 		AspectRatio:     brief.AspectRatio,
 		Locale:          brief.Locale,
 	})

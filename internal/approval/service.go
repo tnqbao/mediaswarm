@@ -38,6 +38,8 @@ type Service struct {
 	metaAppID     string
 	metaAppSecret string
 	publicURL     string
+	dataDir       string
+	ffmpegBin     string
 	wizMu         sync.Mutex
 	wizard        *wizardState
 	oauthStates   map[string]time.Time
@@ -84,6 +86,15 @@ func (s *Service) WithFacebookOAuth(appID, appSecret, publicURL string, oauth Fa
 	s.metaAppSecret = strings.TrimSpace(appSecret)
 	s.publicURL = strings.TrimRight(strings.TrimSpace(publicURL), "/")
 	s.fbOAuth = oauth
+	return s
+}
+
+func (s *Service) WithMediaStorage(dataDir, ffmpegBin string) *Service {
+	s.dataDir = strings.TrimSpace(dataDir)
+	s.ffmpegBin = strings.TrimSpace(ffmpegBin)
+	if s.ffmpegBin == "" {
+		s.ffmpegBin = "ffmpeg"
+	}
 	return s
 }
 
@@ -275,9 +286,9 @@ func (s *Service) handleCallback(ctx context.Context, cb *telegram.CallbackQuery
 			gate:       peeked.Gate,
 			actor:      actor,
 		})
-		prompt := "💬 Nhập góp ý để AI chỉnh sửa lại bài viết này (giữ nguyên chủ đề, ví dụ: \"Viết ngắn gọn hơn, giọng văn u tối hơn, đổi tiêu đề hấp dẫn hơn\"):"
+		prompt := "💬 Nhập góp ý để AI chỉnh sửa lại bài viết này (có thể gửi kèm **ảnh/video mẫu** để định hình style, hoặc nhắn chữ như: \"Viết ngắn gọn hơn, giọng văn u tối hơn\"):"
 		if peeked.Gate == "gate2" {
-			prompt = "💬 Nhập góp ý chỉnh sửa bản hoàn chỉnh (bạn có thể yêu cầu sửa caption/hashtag, đổi ngôn ngữ, giữ nguyên ảnh, hoặc tạo lại ảnh mới — vd: \"Giữ ảnh, viết caption tiếng Thái + thêm #demkhuya\"):"
+			prompt = "💬 Nhập góp ý chỉnh sửa bản hoàn chỉnh:\n• Có thể gửi **chữ** (sửa caption/hashtag, đổi ngôn ngữ, giữ nguyên ảnh)\n• Hoặc gửi **ảnh/video mẫu** (kèm chú thích) để AI tạo lại đúng style bạn muốn:"
 		}
 		return s.tg.SendMessage(ctx, prompt, menuOnlyRow())
 	}
@@ -352,13 +363,13 @@ func (s *Service) handleCommand(ctx context.Context, msg *telegram.Message) erro
 		return nil
 	}
 
+	if handled, err := s.handleWizardMessage(ctx, msg); handled {
+		return err
+	}
+
 	raw := strings.TrimSpace(msg.Text)
 	if raw == "" {
 		return nil
-	}
-
-	if handled, err := s.handleWizardText(ctx, raw); handled {
-		return err
 	}
 
 	fields := strings.Fields(raw)
