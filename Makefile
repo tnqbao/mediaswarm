@@ -10,4 +10,4 @@ test:
 	go test -race ./...
 
 build:
-	go build -o bin/mediaswarm ./cmd/mediaswarm
+	go build -o bin/mswarm ./cmd/mswarm

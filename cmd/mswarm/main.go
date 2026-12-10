@@ -11,7 +11,7 @@ import (
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintf(os.Stderr, "mediaswarm: %v\n", err)
+		fmt.Fprintf(os.Stderr, "mswarm: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -49,7 +49,7 @@ func run(args []string) error {
 
 func runBackup(args []string, cfg *config.Config) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: mediaswarm backup <dest.tar.gz>")
+		return fmt.Errorf("usage: mswarm backup <dest.tar.gz>")
 	}
 
 	manifest, err := app.Backup(cfg, args[0])
@@ -64,7 +64,7 @@ func runBackup(args []string, cfg *config.Config) error {
 
 func runRestore(args []string, cfg *config.Config) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: mediaswarm restore <src.tar.gz> [--verify]")
+		return fmt.Errorf("usage: mswarm restore <src.tar.gz> [--verify]")
 	}
 
 	dryRun := len(args) > 1 && (args[1] == "--verify" || args[1] == "--dry-run")
@@ -80,7 +80,7 @@ func runRestore(args []string, cfg *config.Config) error {
 
 func runMigrate(args []string, cfg *config.Config, logger interface{ Info(string, ...any) }) error {
 	if len(args) == 0 || args[0] != "up" {
-		return fmt.Errorf("usage: mediaswarm migrate up")
+		return fmt.Errorf("usage: mswarm migrate up")
 	}
 
 	_ = logger

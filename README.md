@@ -27,17 +27,17 @@ Self-hosted, single-owner AI Media Company Operating System built as a native Go
 ```sh
 cp .env.example .env
 chmod 600 .env
-go run ./cmd/mediaswarm doctor
-go run ./cmd/mediaswarm migrate up
-go run ./cmd/mediaswarm serve
+go run ./cmd/mswarm doctor
+go run ./cmd/mswarm migrate up
+go run ./cmd/mswarm serve
 ```
 
 Access the embedded Admin & Health UI via `http://127.0.0.1:8080/` (use an SSH tunnel for remote VPS access — see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)).
 
 ## CLI Commands
 
-- `mediaswarm serve` — start HTTP API, embedded Admin UI, Telegram poller, persistent workers, and daily planner.
-- `mediaswarm migrate up` — apply pending forward-only SQLite migrations.
-- `mediaswarm doctor` — inspect database and external binary readiness (`agy`, `ffmpeg`, `ffprobe`).
-- `mediaswarm backup <dest.tar.gz>` — create a crash-consistent online backup archive with SHA-256 manifest.
-- `mediaswarm restore <src.tar.gz> [--verify]` — verify checksums (dry-run) or restore files safely.
+- `mswarm serve` — start HTTP API, embedded Admin UI, Telegram poller, persistent workers, and daily planner.
+- `mswarm migrate up` — apply pending forward-only SQLite migrations.
+- `mswarm doctor` — inspect database and external binary readiness (`agy`, `ffmpeg`, `ffprobe`).
+- `mswarm backup <dest.tar.gz>` — create a crash-consistent online backup archive with SHA-256 manifest.
+- `mswarm restore <src.tar.gz> [--verify]` — verify checksums (dry-run) or restore files safely.
