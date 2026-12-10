@@ -238,11 +238,20 @@ func enqueueNextStageTx(ctx context.Context, tx *sql.Tx, workflowID, gate, now s
 		return nil
 	}
 
+	runAfter := now
+	if stage == "publish" {
+		var nextActionAt sql.NullString
+		_ = tx.QueryRowContext(ctx, `SELECT next_action_at FROM workflows WHERE id = ?`, workflowID).Scan(&nextActionAt)
+		if nextActionAt.Valid && nextActionAt.String > now {
+			runAfter = nextActionAt.String
+		}
+	}
+
 	_, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO tasks (id, workflow_id, agent_id, type, status, priority, attempts, run_after, created_at, updated_at)
 		 VALUES (?, ?, NULL, ?, 'queued', ?, 0, ?, ?, ?)`,
-		uuid.NewString(), workflowID, stage, priority, now, now, now,
+		uuid.NewString(), workflowID, stage, priority, runAfter, now, now,
 	)
 	if err != nil {
 		return fmt.Errorf("enqueue next stage %s: %w", stage, err)

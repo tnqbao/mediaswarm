@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/tnqbao/mediaswarm/internal/provider"
 	"github.com/tnqbao/mediaswarm/internal/workflow"
@@ -58,6 +59,16 @@ func (s *Service) PublishApproved(ctx context.Context, input PublishInput) (Publ
 
 	if wf.State != workflow.StateFinalApproved && wf.State != workflow.StateScheduled {
 		return Publication{}, fmt.Errorf("workflow must be FINAL_APPROVED or SCHEDULED before publishing, got %s", wf.State)
+	}
+
+	if err := s.repo.CheckPublishAllowed(ctx, wf.ChannelID); err != nil {
+		return Publication{}, err
+	}
+
+	if wf.NextActionAt != nil && strings.TrimSpace(*wf.NextActionAt) != "" {
+		if schedAt, err := time.Parse(time.RFC3339, *wf.NextActionAt); err == nil && schedAt.After(time.Now().UTC()) {
+			return Publication{}, ErrScheduledInFuture
+		}
 	}
 
 	approved, err := s.repo.LoadGate2Approved(ctx, wf.ID, input.RevisionID)
