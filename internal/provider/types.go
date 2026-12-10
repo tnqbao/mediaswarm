@@ -69,6 +69,8 @@ type ProviderHealth struct {
 
 type AgentRequest struct {
 	Prompt  string
+	Model   string
+	Effort  string
 	WorkDir string
 	Timeout time.Duration
 }

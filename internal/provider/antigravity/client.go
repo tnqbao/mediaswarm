@@ -106,11 +106,21 @@ func (c *Client) Execute(ctx context.Context, req provider.AgentRequest) (provid
 
 	started := time.Now()
 	args := []string{"-p", req.Prompt, "--output-format", "json"}
-	if c.model != "" {
-		args = append(args, "--model", c.model)
+
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = c.model
 	}
-	if c.effort != "" {
-		args = append(args, "--effort", c.effort)
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+
+	effort := strings.TrimSpace(req.Effort)
+	if effort == "" {
+		effort = c.effort
+	}
+	if effort != "" {
+		args = append(args, "--effort", effort)
 	}
 
 	stdout, stderr, err := c.runner(execCtx, c.bin, args, req.WorkDir)

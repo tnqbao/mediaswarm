@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tnqbao/mediaswarm/internal/agent"
 	"github.com/tnqbao/mediaswarm/internal/approval"
 	"github.com/tnqbao/mediaswarm/internal/company"
 	"github.com/tnqbao/mediaswarm/internal/production"
@@ -21,6 +22,7 @@ import (
 type Pipeline struct {
 	db         *sql.DB
 	companies  *company.Repository
+	agents     *agent.Repository
 	workflows  *workflow.Service
 	research   *research.Service
 	intel      provider.IntelligenceProvider
@@ -59,6 +61,11 @@ func NewPipeline(
 		queue:      queue,
 		feedURLs:   feedURLs,
 	}
+}
+
+func (p *Pipeline) WithAgents(repo *agent.Repository) *Pipeline {
+	p.agents = repo
+	return p
 }
 
 func (p *Pipeline) Handlers() map[string]TaskHandler {
@@ -111,7 +118,53 @@ func (p *Pipeline) handleResearch(ctx context.Context, t task.Task) error {
 		prompt = buildResearchPrompt(ch, cfg, records)
 	}
 
-	res, err := p.intel.Execute(ctx, provider.AgentRequest{Prompt: prompt})
+	role := agent.RoleResearch
+	if cfg.ContentMode == company.ContentModeCreative {
+		role = agent.RoleCreative
+	}
+
+	var activeAgent *agent.Agent
+	if p.agents != nil {
+		ag, agErr := p.agents.GetAgentByRole(ctx, role)
+		if agErr == nil {
+			if !ag.Enabled {
+				return fmt.Errorf("%w: role %s", agent.ErrAgentDisabled, role)
+			}
+			activeAgent = &ag
+		}
+	}
+
+	req := provider.AgentRequest{Prompt: prompt}
+	if activeAgent != nil {
+		req.Model = activeAgent.Model
+		req.Effort = activeAgent.Effort
+	}
+
+	startedAt := time.Now().UTC()
+	res, err := p.intel.Execute(ctx, req)
+	if activeAgent != nil && p.agents != nil {
+		status := "completed"
+		errClass := ""
+		if err != nil {
+			status = "failed"
+			errClass = err.Error()
+		}
+		_ = p.agents.RecordExecution(ctx, agent.Execution{
+			TaskID:        t.ID,
+			WorkflowID:    wf.ID,
+			AgentID:       activeAgent.ID,
+			Role:          activeAgent.Role,
+			Provider:      activeAgent.Provider,
+			Model:         req.Model,
+			Effort:        req.Effort,
+			PromptVersion: activeAgent.InstructionsVersion,
+			Status:        status,
+			DurationMS:    time.Since(startedAt).Milliseconds(),
+			ErrorClass:    errClass,
+			StartedAt:     startedAt.Format(time.RFC3339),
+			CompletedAt:   time.Now().UTC().Format(time.RFC3339),
+		})
+	}
 	if err != nil {
 		return err
 	}
