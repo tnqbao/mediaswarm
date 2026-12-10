@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -162,6 +164,9 @@ func Serve(cfg *config.Config, logger *slog.Logger) error {
 			}
 			return reporting.FormatTelegramSummary(rep), nil
 		})
+		apprSvc.WithQuotaProvider(func(qctx context.Context) (string, error) {
+			return formatQuotaSummary(qctx, agyClient, budgetRepo)
+		})
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
@@ -235,6 +240,72 @@ func buildMuse(ctx context.Context, cfg *config.Config, key []byte, logger *slog
 
 	driver.StartKeepalive(ctx, 10*time.Minute)
 	return muse.NewController(pool, validator, driver), driver, nil
+}
+
+func formatQuotaSummary(ctx context.Context, agyClient *antigravity.Client, budgetRepo *budget.Repository) (string, error) {
+	snap, err := agyClient.Quota(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	vnLoc, locErr := time.LoadLocation("Asia/Ho_Chi_Minh")
+	if locErr != nil {
+		vnLoc = time.FixedZone("UTC+7", 7*3600)
+	}
+
+	var b strings.Builder
+	b.WriteString("💰 NGÂN SÁCH & QUOTA ANTIGRAVITY\n")
+
+	if len(snap.Groups) == 0 {
+		b.WriteString("\n(Không có dữ liệu quota từ Antigravity CLI.)")
+	}
+
+	for _, g := range snap.Groups {
+		fmt.Fprintf(&b, "\n🤖 %s", g.Name)
+		for _, bk := range g.Buckets {
+			pct := int(math.Round(bk.RemainingFraction * 100))
+			winLabel := bk.Name
+			switch strings.ToLower(bk.Window) {
+			case "5h":
+				winLabel = "Giới hạn 5 giờ"
+			case "weekly":
+				winLabel = "Giới hạn tuần"
+			}
+			resetNote := ""
+			if strings.TrimSpace(bk.ResetTime) != "" {
+				if ts, pErr := time.Parse(time.RFC3339, bk.ResetTime); pErr == nil {
+					resetNote = fmt.Sprintf(" (làm mới %s)", ts.In(vnLoc).Format("15:04 02/01"))
+				}
+			}
+			fmt.Fprintf(&b, "\n• %s: %d%% còn lại%s", winLabel, pct, resetNote)
+		}
+		b.WriteString("\n")
+	}
+
+	if budgetRepo != nil {
+		nowUTC := time.Now().UTC()
+		startDay := nowUTC.Format("2006-01-02") + "T00:00:00Z"
+		endDay := nowUTC.Add(24*time.Hour).Format("2006-01-02") + "T00:00:00Z"
+		if recs, uErr := budgetRepo.QueryUsage(ctx, startDay, endDay, ""); uErr == nil {
+			var agyCalls, agyTokens, museJobs float64
+			for _, rec := range recs {
+				if rec.ObservedAmount == nil {
+					continue
+				}
+				switch {
+				case rec.Provider == "antigravity" && rec.UsageType == "agent_call":
+					agyCalls += *rec.ObservedAmount
+				case rec.Provider == "antigravity" && rec.UsageType == "total_tokens":
+					agyTokens += *rec.ObservedAmount
+				case rec.Provider == "muse":
+					museJobs += *rec.ObservedAmount
+				}
+			}
+			fmt.Fprintf(&b, "\n📊 Mức dùng hôm nay (UTC):\n• Antigravity: %.0f lượt gọi (%.0f tokens)\n• Muse: %.0f ảnh/video", agyCalls, agyTokens, museJobs)
+		}
+	}
+
+	return strings.TrimSpace(b.String()), nil
 }
 
 func MigrateUp(cfg *config.Config, logger *slog.Logger) error {

@@ -142,6 +142,58 @@ func (c *Client) Execute(ctx context.Context, req provider.AgentRequest) (provid
 	return parseEnvelope(trimmed, duration)
 }
 
+type QuotaBucket struct {
+	ID                string  `json:"id"`
+	Name              string  `json:"name"`
+	Window            string  `json:"window"`
+	RemainingFraction float64 `json:"remaining_fraction"`
+	ResetTime         string  `json:"reset_time,omitempty"`
+}
+
+type QuotaGroup struct {
+	Name    string        `json:"name"`
+	Buckets []QuotaBucket `json:"buckets"`
+}
+
+type QuotaSnapshot struct {
+	Groups    []QuotaGroup
+	FetchedAt time.Time
+}
+
+// Quota queries the Antigravity CLI (`agy usage --json`) for the account's live quota buckets.
+func (c *Client) Quota(ctx context.Context) (QuotaSnapshot, error) {
+	execCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	stdout, stderr, err := c.runner(execCtx, c.bin, []string{"usage", "--json"}, "")
+	if err != nil {
+		return QuotaSnapshot{}, classifyError(execCtx, err, stdout, stderr)
+	}
+
+	trimmed := bytes.TrimSpace(stdout)
+	var env struct {
+		Status  string `json:"status"`
+		Error   string `json:"error"`
+		Command struct {
+			Data struct {
+				Groups []QuotaGroup `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return QuotaSnapshot{}, provider.NewError(providerName, provider.ErrUpstreamChanged, "invalid agy usage JSON", err)
+	}
+
+	if env.Status != "" && !strings.EqualFold(env.Status, "SUCCESS") {
+		return QuotaSnapshot{}, classifyTextFailure(firstNonEmpty(env.Error, "agy usage returned "+env.Status))
+	}
+
+	return QuotaSnapshot{
+		Groups:    env.Command.Data.Groups,
+		FetchedAt: time.Now().UTC(),
+	}, nil
+}
+
 func parseEnvelope(raw []byte, measuredDuration time.Duration) (provider.AgentResult, error) {
 	var env agyEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {

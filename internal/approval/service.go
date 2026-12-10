@@ -31,6 +31,7 @@ type Service struct {
 	logger        *slog.Logger
 	onApproved    ApprovalHook
 	dailyReport   func(ctx context.Context) (string, error)
+	quotaProvider func(ctx context.Context) (string, error)
 	fbLister      PageLister
 	pageConnector PageConnector
 	fbOAuth       FacebookOAuthProvider
@@ -64,6 +65,11 @@ func (s *Service) WithOnApproved(hook ApprovalHook) *Service {
 
 func (s *Service) WithDailyReportProvider(fn func(ctx context.Context) (string, error)) *Service {
 	s.dailyReport = fn
+	return s
+}
+
+func (s *Service) WithQuotaProvider(fn func(ctx context.Context) (string, error)) *Service {
+	s.quotaProvider = fn
 	return s
 }
 
@@ -352,6 +358,8 @@ func (s *Service) dispatchCommand(ctx context.Context, cmd string) error {
 		return s.replyChannels(ctx)
 	case "/today", "/report":
 		return s.replyDailyReport(ctx)
+	case "/quota", "/budget":
+		return s.replyQuota(ctx)
 	case "/pause":
 		return s.updateCompanyStatus(ctx, "paused")
 	case "/resume":
@@ -372,6 +380,9 @@ func mainMenuButtons() [][]telegram.InlineButton {
 		},
 		{
 			{Text: "📺 Kênh", CallbackData: "cmd:channels"},
+			{Text: "💰 Ngân sách", CallbackData: "cmd:quota"},
+		},
+		{
 			{Text: "▶️ Chạy tiếp", CallbackData: "cmd:resume"},
 			{Text: "⏸ Tạm dừng", CallbackData: "cmd:pause"},
 		},
@@ -402,6 +413,25 @@ func (s *Service) replyDailyReport(ctx context.Context) error {
 	}
 
 	return s.tg.SendMessage(ctx, text, menuOnlyRow())
+}
+
+func (s *Service) replyQuota(ctx context.Context) error {
+	rows := [][]telegram.InlineButton{
+		{
+			{Text: "🔄 Làm mới", CallbackData: "cmd:quota"},
+			{Text: "🏠 Về menu", CallbackData: "cmd:start"},
+		},
+	}
+	if s.quotaProvider == nil {
+		return s.tg.SendMessage(ctx, "⚠️ Chưa bật dịch vụ kiểm tra ngân sách.", rows)
+	}
+
+	text, err := s.quotaProvider(ctx)
+	if err != nil {
+		return s.tg.SendMessage(ctx, "⚠️ Không kiểm tra được quota Antigravity lúc này.", rows)
+	}
+
+	return s.tg.SendMessage(ctx, text, rows)
 }
 
 func (s *Service) replyStatus(ctx context.Context) error {
