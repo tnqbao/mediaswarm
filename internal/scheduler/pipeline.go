@@ -650,21 +650,30 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 		Prompt:             mediaPrompt,
 		SourceRefs:         prop.SourceURLs,
 	})
+	var finalMeta struct {
+		MediaOrigin string `json:"media_origin"`
+	}
+	if err == nil {
+		_ = json.Unmarshal([]byte(finalRev.PayloadJSON), &finalMeta)
+	}
+
 	if p.budgets != nil && museOpKey != "" {
 		if err != nil {
 			_ = p.budgets.Settle(ctx, museOpKey, budget.StatusUnknown)
 		}
 		if err == nil {
 			_ = p.budgets.Settle(ctx, museOpKey, budget.StatusSettled)
-			one := float64(1)
-			_ = p.budgets.RecordUsage(ctx, budget.UsageRecord{
-				Provider:       "muse",
-				ChannelID:      ch.ID,
-				OperationKey:   museOpKey,
-				UsageType:      string(mediaType),
-				ObservedAmount: &one,
-				Unit:           "jobs",
-			})
+			if finalMeta.MediaOrigin != "source_image" {
+				one := float64(1)
+				_ = p.budgets.RecordUsage(ctx, budget.UsageRecord{
+					Provider:       "muse",
+					ChannelID:      ch.ID,
+					OperationKey:   museOpKey,
+					UsageType:      string(mediaType),
+					ObservedAmount: &one,
+					Unit:           "jobs",
+				})
+			}
 		}
 	}
 	if err != nil {
@@ -691,6 +700,11 @@ func (p *Pipeline) handleProduce(ctx context.Context, t task.Task) error {
 
 	var previewBuf strings.Builder
 	fmt.Fprintf(&previewBuf, "📺 Kênh: %s (%s)\n", chName, platform)
+	if finalMeta.MediaOrigin == "source_image" {
+		previewBuf.WriteString("🖼 Nguồn ảnh: Ảnh gốc từ nguồn tin\n")
+	} else {
+		previewBuf.WriteString("🎨 Nguồn ảnh: AI tạo (Muse)\n")
+	}
 	if scheduleAt != "" {
 		fmt.Fprintf(&previewBuf, "⏰ Lịch đăng: %s\n", scheduleAt)
 	} else {
