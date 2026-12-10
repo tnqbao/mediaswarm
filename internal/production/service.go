@@ -2,12 +2,15 @@ package production
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,8 +160,8 @@ func (s *Service) executeOrResumeGeneration(ctx context.Context, workflowID stri
 	}
 
 	if existing != nil {
-		if existing.Status == "downloaded" && existing.ArtifactPath != "" {
-			if _, statErr := os.Stat(existing.ArtifactPath); statErr == nil {
+		if existing.Status == "downloaded" && existing.ArtifactPath != "" && existing.ArtifactSHA256 != "" {
+			if actualHash, hashErr := hashArtifactFile(existing.ArtifactPath); hashErr == nil && actualHash == existing.ArtifactSHA256 {
 				return provider.Artifact{
 					Path:      existing.ArtifactPath,
 					SHA256:    existing.ArtifactSHA256,
@@ -248,6 +251,21 @@ func (s *Service) finishGenerationJob(ctx context.Context, workflowID, stableReq
 	}
 
 	return artifact, nil
+}
+
+func hashArtifactFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (s *Service) runDeterministicQC(ctx context.Context, revisionID string, brief ContentBrief, artifact provider.Artifact) QualityReport {

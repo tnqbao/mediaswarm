@@ -82,18 +82,12 @@ func (p *DailyPlanner) PlanDate(ctx context.Context, now time.Time) (int, error)
 		}
 
 		for i := existing; i < ch.DailyTarget; i++ {
-			wf, err := p.workflows.CreateWorkflow(ctx, ch.ID, &runID)
-			if err != nil {
-				return created, err
+			var schedAt *time.Time
+			if s, ok := computeScheduledSlotUTC(cfg, localDate, loc, i); ok {
+				schedAt = &s
 			}
 
-			if schedAt, ok := computeScheduledSlotUTC(cfg, localDate, loc, i); ok {
-				if err := p.setWorkflowNextActionAt(ctx, wf.ID, schedAt); err != nil {
-					return created, err
-				}
-			}
-
-			if _, err := p.queue.Enqueue(ctx, wf.ID, nil, "research", 5, now); err != nil {
+			if err := p.createPlannedWorkflowTx(ctx, ch.ID, runID, schedAt, now); err != nil {
 				return created, err
 			}
 
@@ -150,17 +144,42 @@ func computeScheduledSlotUTC(cfg company.ChannelConfig, localDate string, loc *t
 	return t.UTC(), true
 }
 
-func (p *DailyPlanner) setWorkflowNextActionAt(ctx context.Context, workflowID string, at time.Time) error {
-	_, err := p.db.ExecContext(
-		ctx,
-		`UPDATE workflows SET next_action_at = ? WHERE id = ?`,
-		at.UTC().Format(time.RFC3339), workflowID,
-	)
+func (p *DailyPlanner) createPlannedWorkflowTx(ctx context.Context, channelID, dailyRunID string, schedAt *time.Time, now time.Time) error {
+	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("set workflow next_action_at: %w", err)
+		return fmt.Errorf("begin planned workflow tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	wfID := uuid.NewString()
+	nowStr := now.UTC().Format(time.RFC3339)
+
+	var nextAction any
+	if schedAt != nil {
+		nextAction = schedAt.UTC().Format(time.RFC3339)
 	}
 
-	return nil
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO workflows (id, daily_run_id, channel_id, state, version, next_action_at, created_at, updated_at)
+		 VALUES (?, ?, ?, 'PLANNED', 1, ?, ?, ?)`,
+		wfID, dailyRunID, channelID, nextAction, nowStr, nowStr,
+	)
+	if err != nil {
+		return fmt.Errorf("insert planned workflow: %w", err)
+	}
+
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO tasks (id, workflow_id, agent_id, type, status, priority, attempts, run_after, created_at, updated_at)
+		 VALUES (?, ?, NULL, 'research', 'queued', 5, 0, ?, ?, ?)`,
+		uuid.NewString(), wfID, nowStr, nowStr, nowStr,
+	)
+	if err != nil {
+		return fmt.Errorf("enqueue planned research task: %w", err)
+	}
+
+	return tx.Commit()
 }
 
 func (p *DailyPlanner) recoverMissingResearchTasks(ctx context.Context, dailyRunID string, now time.Time) error {
@@ -229,6 +248,62 @@ func (p *DailyPlanner) RecoverMissingReconcileTasks(ctx context.Context, now tim
 	for _, wfID := range missing {
 		if _, err := p.queue.Enqueue(ctx, wfID, nil, "reconcile", 5, now); err != nil {
 			return fmt.Errorf("recover reconcile task for workflow %s: %w", wfID, err)
+		}
+	}
+
+	return p.recoverAbandonedPublishingIntents(ctx, now)
+}
+
+func (p *DailyPlanner) recoverAbandonedPublishingIntents(ctx context.Context, now time.Time) error {
+	rows, err := p.db.QueryContext(
+		ctx,
+		`SELECT p.id, p.workflow_id, p.remote_ids_json FROM publications p
+		 WHERE p.state = 'publishing'
+		 AND NOT EXISTS (
+		   SELECT 1 FROM tasks t
+		   WHERE t.workflow_id = p.workflow_id AND t.type IN ('publish', 'reconcile') AND t.status IN ('queued', 'running')
+		 )`,
+	)
+	if err != nil {
+		return fmt.Errorf("query abandoned publishing intents: %w", err)
+	}
+	defer rows.Close()
+
+	type abandoned struct {
+		pubID     string
+		wfID      string
+		remoteRaw string
+	}
+	var list []abandoned
+	for rows.Next() {
+		var a abandoned
+		if err := rows.Scan(&a.pubID, &a.wfID, &a.remoteRaw); err != nil {
+			return fmt.Errorf("scan abandoned publishing intent: %w", err)
+		}
+		list = append(list, a)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	nowStr := now.UTC().Format(time.RFC3339)
+	for _, a := range list {
+		if strings.Contains(a.remoteRaw, `"remote_id":"`) && !strings.Contains(a.remoteRaw, `"remote_id":""`) {
+			if _, err := p.queue.Enqueue(ctx, a.wfID, nil, "reconcile", 5, now); err != nil {
+				return fmt.Errorf("enqueue reconcile for abandoned publishing %s: %w", a.wfID, err)
+			}
+			continue
+		}
+
+		tx, err := p.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin abandon mark tx: %w", err)
+		}
+		_, _ = tx.ExecContext(ctx, `UPDATE publications SET state = 'unknown' WHERE id = ? AND state = 'publishing'`, a.pubID)
+		_, _ = tx.ExecContext(ctx, `UPDATE workflows SET state = 'PUBLISH_UNKNOWN', version = version + 1, updated_at = ? WHERE id = ? AND state = 'PUBLISHING'`, nowStr, a.wfID)
+		if err := tx.Commit(); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("commit abandoned publishing unknown mark: %w", err)
 		}
 	}
 

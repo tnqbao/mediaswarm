@@ -185,6 +185,15 @@ func (s *Service) ReconcilePublication(ctx context.Context, publicationID string
 		return Publication{}, err
 	}
 
+	if approved, appErr := s.repo.LoadGate2Approved(ctx, pub.WorkflowID, pub.FinalRevisionID); appErr == nil {
+		var manifest struct {
+			ExternalPageID string `json:"external_page_id"`
+		}
+		if json.Unmarshal([]byte(approved.PayloadJSON), &manifest) == nil && manifest.ExternalPageID != "" && manifest.ExternalPageID != ch.ExternalPageID {
+			return Publication{}, ErrWrongPage
+		}
+	}
+
 	receipt, err := s.fb.Reconcile(ctx, ch, pub.RemoteID)
 	if err != nil {
 		return Publication{}, err
